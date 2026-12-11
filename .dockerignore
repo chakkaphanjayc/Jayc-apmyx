@@ -1,0 +1,10 @@
+.git
+.venv
+build
+logs
+tests
+__pycache__
+*.pyc
+.pytest_cache
+backend/wrapper-runtime
+backend/runtime

@@ -1,5 +1,7 @@
 # apmyx
 
+> **Note:** This repository is a clone and reupload based on [rwnk-12/apmyx-gui](https://github.com/rwnk-12/apmyx-gui), extended with a self-hosted web version (`web/`), Docker/Kiri Compose support, and Proxmox LXC deployment.
+
 A GUI-based Apple Music downloader for Atmos, Lossless, and AAC formats (needs to be built from source for MacOS, Linux).
 
 **Get the latest Windows app from [releases](https://github.com/rwnk-12/apmyx-gui/releases)**. Please refer to the [Installation](https://github.com/rwnk-12/apmyx-gui?tab=readme-ov-file#installation) section before starting the GUI to avoid any errors.

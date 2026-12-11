@@ -96,14 +96,14 @@ volumes:
 
 1. Build `wrapper-v2:local` from [glomatico/wrapper-v2](https://github.com/glomatico/wrapper-v2):
    ```bash
-   git clone https://github.com/glomatico/wrapper-v2.git /opt/wrapper-v2
-   cd /opt/wrapper-v2
-   ./tools/build-docker.sh "/path/to/AppleMusic-build-1109.apk" --arch x86_64
+    git clone https://github.com/glomatico/wrapper-v2.git /opt/wrapper-v2
+    cd /opt/wrapper-v2
+    ./tools/build-docker.sh "/path/to/AppleMusic-build-1109.apk" --arch x86_64
    ```
 2. Start `apmyx-web` with the `wrapper-v2` profile:
    ```bash
-   cd /opt/Jayc-apmyx
-   docker compose --profile wrapper-v2 up -d
+    cd /opt/Jayc-apmyx
+    docker compose --profile wrapper-v2 up -d
    ```
 3. In **Settings → Default output & wrapper**, select **Wrapper v2** and set **Wrapper v2 URL** to `http://wrapper-v2`.
 
@@ -171,7 +171,7 @@ Back up `/var/lib/apmyx` (contains `state.sqlite3`, `settings.json`, and the `wr
 
 ## Troubleshooting
 
-- **`/music` not writable**: Verify the host directory ownership and permissions allow writes from the container (runs as `root` in Docker by default).
+- `/music` **not writable**: Verify the host directory ownership and permissions allow writes from the container (runs as `root` in Docker by default).
 - **Wrapper offline or expired session**: Go to **Settings → Wrapper** in the Web UI and click **Start Wrapper Lite** or re-run Apple Sign-In.
 - **Check container logs**:
   ```bash

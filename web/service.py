@@ -95,6 +95,7 @@ def default_settings():
             "queue-max-attempts": 3,
             "queue-retry-interval": 60,
             "queue-retry-multiplier": 2,
+            "queue-concurrency": 1,
             "quiet-hours-enabled": False,
             "quiet-hours-start": "23:00",
             "quiet-hours-end": "07:00",
@@ -181,6 +182,7 @@ class WebService:
         self._thread = None
         self._active_lock = threading.Lock()
         self._active = {}
+        self._workers = set()
         self._progress = {}
         self._scanning_watches = set()
 
@@ -280,11 +282,35 @@ class WebService:
                 break
             if self._scan_watch(watch):
                 did_work = True
-        if not is_quiet_hours(load_settings(), now=now):
-            job = self.store.claim_job(now=now)
-            if job:
-                did_work = True
-                self._run_job(job)
+        cfg = load_settings()
+        if not is_quiet_hours(cfg, now=now):
+            max_parallel = max(1, min(8, int(cfg.get("queue-concurrency") or 1)))
+            if max_parallel == 1:
+                job = self.store.claim_job(now=now)
+                if job:
+                    did_work = True
+                    self._run_job(job)
+            else:
+                while not self._stop.is_set():
+                    with self._active_lock:
+                        if len(self._workers) >= max_parallel:
+                            break
+                    job = self.store.claim_job(now=now)
+                    if not job:
+                        break
+                    did_work = True
+                    with self._active_lock:
+                        self._workers.add(job["id"])
+
+                    def _worker(target_job=job):
+                        try:
+                            self._run_job(target_job)
+                        finally:
+                            with self._active_lock:
+                                self._workers.discard(target_job["id"])
+                            self.wake()
+
+                    threading.Thread(target=_worker, daemon=True).start()
         return did_work
 
     def _run(self):

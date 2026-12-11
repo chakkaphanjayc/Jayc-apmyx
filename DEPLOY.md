@@ -48,21 +48,13 @@ cd apmyx-gui
 mkdir -p build/local-data build/local-music
 ```
 
-Create a `.env` file next to `compose.yaml` (do not commit it):
+Copy `.env.example` to `.env` next to `compose.yaml` (do not commit `.env`):
 
-```env
-APMYX_WEB_USER=admin
-APMYX_WEB_PASSWORD=replace-with-a-long-random-secret
-APMYX_STOREFRONT=us
-
-# Optional: allow access from your LAN (default is 127.0.0.1)
-# APMYX_BIND_HOST=0.0.0.0
-# APMYX_PORT=8080
-
-# Optional: point downloads or app data to a host mountpoint
-# APMYX_HOST_DATA_DIR=/srv/apmyx/data
-# APMYX_HOST_MUSIC_DIR=/mnt/music
+```bash
+cp .env.example .env
 ```
+
+Edit `.env` to set `APMYX_WEB_PASSWORD` and optionally customize `APMYX_BIND_HOST`, `APMYX_PORT`, `APMYX_STOREFRONT`, `APMYX_HOST_DATA_DIR`, or `APMYX_HOST_MUSIC_DIR`.
 
 ### 2. Build and start
 
@@ -98,6 +90,25 @@ volumes:
 
 ---
 
+### Optional: Running Wrapper v2 alongside apmyx-web
+
+`glomatico/wrapper-v2` cannot be pre-bundled in the `apmyx-web` image because it requires your own local Apple Music 3.6.0-beta (build 1109) `.apk`/`.apkm` at build time. However, `compose.yaml` includes an optional `wrapper-v2` profile on the same Docker network:
+
+1. Build `wrapper-v2:local` from [glomatico/wrapper-v2](https://github.com/glomatico/wrapper-v2):
+   ```bash
+   git clone https://github.com/glomatico/wrapper-v2.git /opt/wrapper-v2
+   cd /opt/wrapper-v2
+   ./tools/build-docker.sh "/path/to/AppleMusic-build-1109.apk" --arch x86_64
+   ```
+2. Start `apmyx-web` with the `wrapper-v2` profile:
+   ```bash
+   cd /opt/Jayc-apmyx
+   docker compose --profile wrapper-v2 up -d
+   ```
+3. In **Settings → Default output & wrapper**, select **Wrapper v2** and set **Wrapper v2 URL** to `http://wrapper-v2`.
+
+---
+
 ## Reverse Proxy Example (Caddy)
 
 ```caddyfile
@@ -112,16 +123,49 @@ Caddy automatically provisions TLS certificates. Restrict access further with a 
 
 ## Upgrading & Backups
 
-### Upgrade (Docker / Kiri Compose)
+### Safe Upgrade (Docker / Kiri Compose)
+
+Always stop the container and back up your persistent data directory (`/var/lib/apmyx` on the host, e.g. `./build/local-data`) **before** pulling or rebuilding so SQLite (`state.sqlite3`) is quiesced and you have a clean rollback point:
 
 ```bash
-git pull
+cd /opt/Jayc-apmyx   # or your repo directory
+
+# 1. Record current commit in case you need to roll back
+git rev-parse --short HEAD
+
+# 2. Stop the container cleanly so no SQLite writes or downloads are mid-flight
+docker compose down
+
+# 3. Back up state.sqlite3, settings.json, and wrapper-lite-qemu/
+mkdir -p backups
+tar -czf "backups/apmyx-data-$(date +%Y%m%d-%H%M%S).tar.gz" -C build/local-data .
+
+# 4. Pull latest code (fast-forward only) and rebuild
+git pull --ff-only
+docker compose up -d --build
+
+# 5. Verify health and logs
+docker compose ps
+docker compose logs --tail=50 apmyx-web
+```
+
+> **Note:** Your `.env`, `build/local-data` (`state.sqlite3`, `settings.json`, `wrapper-lite-qemu/`), and `build/local-music` (`/music`) are preserved across container rebuilds. SQLite schema migrations run automatically on startup.
+
+### Rollback
+
+If an upgrade has an issue, stop the container, restore your backup and previous commit, and start it again:
+
+```bash
+docker compose down
+rm -rf build/local-data/*
+tar -xzf backups/apmyx-data-<timestamp>.tar.gz -C build/local-data
+git checkout <previous-commit>
 docker compose up -d --build
 ```
 
 ### Backups
 
-Back up `/var/lib/apmyx` (contains `state.sqlite3`, `settings.json`, and the `wrapper-lite-qemu/` runtime/session directory). Your downloaded tracks live separately in `/music`.
+Back up `/var/lib/apmyx` (contains `state.sqlite3`, `settings.json`, and the `wrapper-lite-qemu/` runtime/session directory) while the container is stopped, or use SQLite's online backup command for `state.sqlite3`. Your downloaded tracks live separately in `/music`.
 
 ---
 

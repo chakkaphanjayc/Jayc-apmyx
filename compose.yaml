@@ -17,3 +17,13 @@ services:
       - ${APMYX_HOST_MUSIC_DIR:-./build/local-music}:/music
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  wrapper-v2:
+    profiles: ["wrapper-v2"]
+    image: ${WRAPPER_V2_IMAGE:-wrapper-v2:local}
+    restart: unless-stopped
+    volumes:
+      - wrapper_v2_data:/srv/wrapper/data
+
+volumes:
+  wrapper_v2_data:

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>apmyx</title>
   <style>
-    :root{color-scheme:dark;--bg:#111313;--panel:#1a1e1e;--panel-2:#141818;--line:#303737;--muted:#a0aaa8;--accent:#b4f05d;--warn:#ffd37a;--bad:#ff8c85}
+    :root{color-scheme:dark;--bg:#111313;--panel:#1a1e1e;--panel-2:#141818;--line:#303737;--muted:#b2bcba;--accent:#b4f05d;--warn:#ffd37a;--bad:#ff8c85}
     *{box-sizing:border-box}
     ::selection{background:#b4f05d38;color:#f3f5f2}
     body{margin:0;background:var(--bg);color:#f3f5f2;font:15px/1.5 ui-sans-serif,system-ui,sans-serif;overflow-x:clip}
@@ -186,6 +186,27 @@
   <section id="queue" class="page">
     <div class="row spread wrap"><h1>Live queue</h1><button id="refresh-queue" type="button" class="button-small">Refresh</button></div>
     <p class="subtle">Downloads run one at a time in the background. Configure max attempts and retry interval in Settings.</p>
+    <div class="panel stack" style="gap:12px;padding:14px 16px">
+      <div class="row wrap">
+        <input id="queue-search" class="grow" placeholder="Search queue by title, artist, album, URL, or error…" aria-label="Search live queue">
+        <label class="row">Per page
+          <select id="queue-page-size" aria-label="Queue items per page">
+            <option value="25">25</option>
+            <option value="50" selected>50</option>
+            <option value="100">100</option>
+            <option value="250">250</option>
+            <option value="0">Show all</option>
+          </select>
+        </label>
+      </div>
+      <div id="queue-tabs" class="row wrap" role="tablist" aria-label="Queue sections">
+        <button type="button" class="button-small nav active" data-qtab="all" role="tab" aria-selected="true">All (0)</button>
+        <button type="button" class="button-small nav" data-qtab="active" role="tab" aria-selected="false">Active (0)</button>
+        <button type="button" class="button-small nav" data-qtab="waiting" role="tab" aria-selected="false">Waiting to retry (0)</button>
+        <button type="button" class="button-small nav" data-qtab="complete" role="tab" aria-selected="false">Completed (0)</button>
+        <button type="button" class="button-small nav" data-qtab="errors" role="tab" aria-selected="false">Error &amp; Skipped (0)</button>
+      </div>
+    </div>
     <div class="panel row spread wrap" id="queue-batch-bar" style="padding:12px 16px">
       <div class="row wrap">
         <button id="queue-select-all" type="button" class="button-small">Select all</button>
@@ -200,9 +221,16 @@
       </div>
     </div>
     <div id="job-list" class="panel"></div>
-    <h2 style="margin-top:24px">Needs attention</h2>
-    <p class="subtle">Tracks waiting to retry automatically and items that failed, were skipped, or were cancelled.</p>
+    <div id="queue-error-heading" style="margin-top:24px">
+      <h2>Needs attention</h2>
+      <p class="subtle">Tracks waiting to retry automatically and items that failed, were skipped, or were cancelled.</p>
+    </div>
     <div id="error-job-list" class="panel"></div>
+    <div id="queue-pager" class="row spread wrap hidden" style="margin-top:12px">
+      <button id="queue-prev" type="button" class="button-small">Previous</button>
+      <span id="queue-page-info" class="subtle"></span>
+      <button id="queue-next" type="button" class="button-small">Next</button>
+    </div>
   </section>
   <section id="library" class="page">
     <h1>Local library</h1>
@@ -1354,8 +1382,31 @@ function restoreQueueFocus(token){
   const target=document.querySelector(`#queue [data-job-id="${CSS.escape(token.jobId)}"][data-role="${CSS.escape(token.role)}"]`);
   if(target&&typeof target.focus==="function")target.focus({preventScroll:true});
 }
-$("queue-select-all").onclick=()=>{for(const j of cachedJobs)selectedJobIds.add(j.id);refreshJobs(true);};
-$("queue-select-errors").onclick=()=>{selectedJobIds.clear();for(const j of cachedJobs){if(["failed","skipped","cancelled"].includes(j.state))selectedJobIds.add(j.id);}refreshJobs(true);};
+let queueTab="all",queuePage=1,queuePageSize=50,queueQuery="";
+function jobMatchesQuery(job, q){
+  if(!q)return true;
+  const req=job.request||{};
+  const hay=[readableJobTitle(req,job.progress,job.track_id),req.artist,req.album,req.url,job.state,job.error,job.track_id].filter(Boolean).join(" ").toLowerCase();
+  return hay.includes(q);
+}
+for(const btn of document.querySelectorAll("#queue-tabs [data-qtab]")){
+  btn.onclick=()=>{
+    queueTab=btn.dataset.qtab||"all";
+    queuePage=1;
+    for(const b of document.querySelectorAll("#queue-tabs [data-qtab]")){
+      const active=b===btn;
+      b.classList.toggle("active",active);
+      b.setAttribute("aria-selected",String(active));
+    }
+    refreshJobs(true);
+  };
+}
+$("queue-search").oninput=()=>{queueQuery=$("queue-search").value.trim().toLowerCase();queuePage=1;refreshJobs(true);};
+$("queue-page-size").onchange=()=>{queuePageSize=Number($("queue-page-size").value||0);queuePage=1;refreshJobs(true);};
+$("queue-prev").onclick=()=>{if(queuePage>1){queuePage--;refreshJobs(true);}};
+$("queue-next").onclick=()=>{queuePage++;refreshJobs(true);};
+$("queue-select-all").onclick=()=>{const visible=cachedJobs.filter(j=>jobMatchesQuery(j,queueQuery));for(const j of visible)selectedJobIds.add(j.id);refreshJobs(true);};
+$("queue-select-errors").onclick=()=>{selectedJobIds.clear();for(const j of cachedJobs){if(["failed","skipped","cancelled"].includes(j.state)&&jobMatchesQuery(j,queueQuery))selectedJobIds.add(j.id);}refreshJobs(true);};
 $("queue-clear-sel").onclick=()=>{selectedJobIds.clear();refreshJobs(true);};
 $("queue-batch-delete").onclick=async()=>{
   const ids=cachedJobs.filter(j=>selectedJobIds.has(j.id)&&j.state!=="running").map(j=>j.id);
@@ -1378,7 +1429,7 @@ $("queue-batch-retry").onclick=async()=>{
 $("refresh-queue").onclick=()=>refreshJobs(true);
 async function refreshJobs(forceRender=false){
   try{
-    const {jobs}=await api("/api/jobs");
+    const {jobs}=await api("/api/jobs?limit=0");
     cachedJobs=jobs;
     const validIds=new Set(jobs.map(j=>j.id));
     for(const id of [...selectedJobIds])if(!validIds.has(id))selectedJobIds.delete(id);
@@ -1388,29 +1439,70 @@ async function refreshJobs(forceRender=false){
     if(!forceRender&&snap===lastJobsSnapshot){updateBatchButtons();return;}
     lastJobsSnapshot=snap;
     const focusToken=captureQueueFocus();
-    const activeJobs=jobs.filter(j=>(j.state==="pending"&&!isRetryWaiting(j))||j.state==="running");
-    const historyJobs=jobs.filter(j=>j.state==="complete");
-    const waitingRetryJobs=jobs.filter(j=>isRetryWaiting(j));
-    const terminalErrJobs=jobs.filter(j=>["failed","skipped","cancelled"].includes(j.state));
-    const root=$("job-list"),errRoot=$("error-job-list");
-    const mainNodes=[];
-    const activeHead=el("div",undefined,"queue-section-head");
-    activeHead.append(el("h3","Active"),el("span",`${activeJobs.length}`,"pill"));
-    mainNodes.push(activeHead,...(activeJobs.length?renderGroupedJobs(activeJobs):[el("div","No active downloads.","subtle")]));
-    const histHead=el("div",undefined,"queue-section-head");
-    histHead.append(el("h3","History"),el("span",`${historyJobs.length}`,"pill"));
-    mainNodes.push(histHead,...(historyJobs.length?renderGroupedJobs(historyJobs):[el("div","No completed downloads yet.","subtle")]));
-    root.replaceChildren(...mainNodes);
-    const errNodes=[];
-    if(waitingRetryJobs.length){
-      const waitHead=el("div",undefined,"queue-section-head");
-      waitHead.append(el("h3","Waiting to retry"),el("span",`${waitingRetryJobs.length}`,"pill warn"));
-      errNodes.push(waitHead,...renderGroupedJobs(waitingRetryJobs));
+    const filtered=jobs.filter(j=>jobMatchesQuery(j,queueQuery));
+    const activeAll=filtered.filter(j=>(j.state==="pending"&&!isRetryWaiting(j))||j.state==="running");
+    const historyAll=filtered.filter(j=>j.state==="complete");
+    const waitingAll=filtered.filter(j=>isRetryWaiting(j));
+    const errorsAll=filtered.filter(j=>["failed","skipped","cancelled"].includes(j.state));
+    const counts={all:filtered.length,active:activeAll.length,waiting:waitingAll.length,complete:historyAll.length,errors:errorsAll.length};
+    const tabLabels={all:"All",active:"Active",waiting:"Waiting to retry",complete:"Completed",errors:"Error & Skipped"};
+    for(const b of document.querySelectorAll("#queue-tabs [data-qtab]")){
+      const k=b.dataset.qtab;b.textContent=`${tabLabels[k]} (${counts[k]??0})`;
     }
-    const termHead=el("div",undefined,"queue-section-head");
-    termHead.append(el("h3","Error / Skipped / Cancelled"),el("span",`${terminalErrJobs.length}`,"pill"));
-    errNodes.push(termHead,...(terminalErrJobs.length?renderGroupedJobs(terminalErrJobs):[el("div","No error or skipped songs.","subtle")]));
-    errRoot.replaceChildren(...errNodes);
+    const paginate=list=>{
+      if(!queuePageSize||queuePageSize<=0)return {slice:list,pages:1};
+      const pages=Math.max(1,Math.ceil(list.length/queuePageSize));
+      queuePage=Math.min(Math.max(1,queuePage),pages);
+      const start=(queuePage-1)*queuePageSize;
+      return {slice:list.slice(start,start+queuePageSize),pages};
+    };
+    const root=$("job-list"),errRoot=$("error-job-list"),errHead=$("queue-error-heading"),pager=$("queue-pager");
+    if(queueTab==="all"){
+      root.classList.remove("hidden");errRoot.classList.remove("hidden");errHead.classList.remove("hidden");
+      const mainAll=[...activeAll,...historyAll];
+      const {slice:mainSlice,pages:mainPages}=paginate(mainAll);
+      const activeJobs=mainSlice.filter(j=>(j.state==="pending"&&!isRetryWaiting(j))||j.state==="running");
+      const historyJobs=mainSlice.filter(j=>j.state==="complete");
+      const mainNodes=[];
+      const activeHead=el("div",undefined,"queue-section-head");
+      activeHead.append(el("h3","Active"),el("span",`${activeAll.length}`,"pill"));
+      mainNodes.push(activeHead,...(activeJobs.length?renderGroupedJobs(activeJobs):[el("div","No active downloads.","subtle")]));
+      const histHead=el("div",undefined,"queue-section-head");
+      histHead.append(el("h3","History"),el("span",`${historyAll.length}`,"pill"));
+      mainNodes.push(histHead,...(historyJobs.length?renderGroupedJobs(historyJobs):[el("div","No completed downloads yet.","subtle")]));
+      root.replaceChildren(...mainNodes);
+      const {slice:errSlice,pages:errPages}=paginate(waitingAll.concat(errorsAll));
+      const waitingRetryJobs=errSlice.filter(j=>isRetryWaiting(j));
+      const terminalErrJobs=errSlice.filter(j=>["failed","skipped","cancelled"].includes(j.state));
+      const errNodes=[];
+      if(waitingRetryJobs.length){
+        const waitHead=el("div",undefined,"queue-section-head");
+        waitHead.append(el("h3","Waiting to retry"),el("span",`${waitingAll.length}`,"pill warn"));
+        errNodes.push(waitHead,...renderGroupedJobs(waitingRetryJobs));
+      }
+      const termHead=el("div",undefined,"queue-section-head");
+      termHead.append(el("h3","Error / Skipped / Cancelled"),el("span",`${errorsAll.length}`,"pill"));
+      errNodes.push(termHead,...(terminalErrJobs.length?renderGroupedJobs(terminalErrJobs):[el("div","No error or skipped songs.","subtle")]));
+      errRoot.replaceChildren(...errNodes);
+      const totalPages=Math.max(mainPages,errPages);
+      pager.classList.toggle("hidden",totalPages<=1);
+      $("queue-page-info").textContent=`Page ${queuePage} of ${totalPages} (${filtered.length} total)`;
+      $("queue-prev").disabled=queuePage<=1;$("queue-next").disabled=queuePage>=totalPages;
+    }else{
+      const map={active:activeAll,waiting:waitingAll,complete:historyAll,errors:errorsAll};
+      const targetList=map[queueTab]||[];
+      const {slice,pages}=paginate(targetList);
+      if(queueTab==="waiting"||queueTab==="errors"){
+        root.classList.add("hidden");errHead.classList.add("hidden");errRoot.classList.remove("hidden");
+        errRoot.replaceChildren(...(slice.length?renderGroupedJobs(slice):[el("div","No matching jobs.","subtle")]));
+      }else{
+        root.classList.remove("hidden");errHead.classList.add("hidden");errRoot.classList.add("hidden");
+        root.replaceChildren(...(slice.length?renderGroupedJobs(slice):[el("div","No matching jobs.","subtle")]));
+      }
+      pager.classList.toggle("hidden",pages<=1);
+      $("queue-page-info").textContent=`Page ${queuePage} of ${pages} (${targetList.length} total)`;
+      $("queue-prev").disabled=queuePage<=1;$("queue-next").disabled=queuePage>=pages;
+    }
     updateBatchButtons();
     restoreQueueFocus(focusToken);
   }catch(e){$("job-list").textContent=e.message;}

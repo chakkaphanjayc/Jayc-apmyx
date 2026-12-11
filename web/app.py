@@ -464,10 +464,10 @@ def _enrich_job(record: dict, default_max: int | None = None) -> dict:
 
 
 @app.get("/api/jobs", dependencies=[Depends(require_login)])
-def jobs():
+def jobs(limit: int = 0):
     default_max = _default_max_attempts()
-    records = [_enrich_job(record, default_max) for record in service.store.list_jobs()]
-    return {"jobs": records}
+    records = [_enrich_job(record, default_max) for record in service.store.list_jobs(limit=limit)]
+    return {"jobs": records, "total": len(records)}
 
 
 @app.post("/api/jobs/batch-paste", dependencies=[Depends(require_login)])

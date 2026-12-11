@@ -309,6 +309,7 @@ with sync_playwright() as playwright:
             ]
             route.fulfill(status=200, content_type="application/json", body=json.dumps({"jobs": jobs}))
 
+        page.route("**/api/jobs?*", jobs_handler)
         page.route("**/api/jobs", jobs_handler)
         page.route(
             "**/api/jobs/job-fail/retry",
@@ -366,6 +367,7 @@ with sync_playwright() as playwright:
         page.locator("#queue-batch-cancel").click()
         assert "job-wait" in poll_state["batch_cancelled"]
 
+        page.unroute("**/api/jobs?*")
         page.unroute("**/api/jobs")
         page.unroute("**/api/jobs/job-fail/retry")
         page.unroute("**/api/jobs/batch-retry")

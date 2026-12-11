@@ -17,6 +17,8 @@ backend/**/cookies.txt
 backend/wrapper-runtime/
 config.yaml
 update-state.json
+.env
+backups/
 logs/
 apmyx-fixed/
 AM-DL downloads/

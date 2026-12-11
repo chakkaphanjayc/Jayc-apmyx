@@ -697,9 +697,14 @@ class Store:
 
     def list_jobs(self, limit=100):
         with self.connect() as db:
-            rows = db.execute(
-                "SELECT * FROM jobs ORDER BY created DESC LIMIT ?", (limit,)
-            ).fetchall()
+            if limit is None or int(limit) <= 0:
+                rows = db.execute(
+                    "SELECT * FROM jobs ORDER BY created DESC"
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM jobs ORDER BY created DESC LIMIT ?", (int(limit),)
+                ).fetchall()
             result = []
             for row in rows:
                 item = dict(row)

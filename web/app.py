@@ -672,8 +672,8 @@ def create_watch(body: WatchRequest):
                 raise ValueError(favorite["message"])
             url = favorite["url"]
         parts = apple.validate_music_url(url)
-        if "/playlist/" not in parts.path:
-            raise ValueError("Paste an Apple Music playlist link.")
+        if "/playlist/" not in parts.path and "/album/" not in parts.path:
+            raise ValueError("Paste an Apple Music playlist or album link.")
         settings["watch-quality"] = quality
         if body.kind == "library" and settings.get("wrapper") != "wrapper-v2":
             raise ValueError("Authenticated library watches currently require Wrapper v2.")

@@ -441,9 +441,9 @@ async function watchFromDiscover(item, button){
   const prev=button.textContent;button.disabled=true;button.textContent="Adding…";
   try{
     const profileId=$("profile-select")?.value||null;
-    await api("/api/watches",{method:"POST",body:JSON.stringify({name:item.name||"Watchlist",url:item.appleMusicUrl,kind:"public",interval_minutes:15,quality:$("quality").value||"ALAC",profile_id:profileId})});
+    await api("/api/watches",{method:"POST",body:JSON.stringify({name:item.name||"Watchlist",url:item.appleMusicUrl,kind:"catalog",interval_minutes:15,quality:$("quality").value||"ALAC",profile_id:profileId})});
     button.textContent="✓ Watchlisted";
-    loadWatches();
+    refreshWatches();
     showToast(`Added "${item.name||"item"}" to Watchlists.`);
   }catch(e){
     button.textContent=prev;button.disabled=false;

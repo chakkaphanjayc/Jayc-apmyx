@@ -1,0 +1,341 @@
+"""Background Wrapper Lite lifecycle and interactive Apple sign-in for the web UI."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import socket
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SETUP_QEMU_PATH = ROOT / "scripts" / "wrappers" / "setup_qemu.py"
+
+
+def _load_setup_qemu():
+    spec = importlib.util.spec_from_file_location("apmyx_setup_qemu", SETUP_QEMU_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+def _default_accel() -> str:
+    override = os.environ.get("APMYX_WRAPPER_ACCEL", "").strip().lower()
+    if override in {"kvm", "tcg", "auto"}:
+        return override
+    if os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return "kvm"
+    return "tcg"
+
+
+def _sanitize_line(line: str) -> str:
+    text = line.strip()
+    if not text:
+        return ""
+    text = re.sub(r"(?i)(password|token|secret|cookie|authorization)[^\s,;]*", r"\1=[redacted]", text)
+    return text[:240]
+
+
+class WrapperAuthManager:
+    """Manages local Wrapper Lite startup and Apple ID + 2FA sign-in without blocking HTTP."""
+
+    def __init__(self, http_port: int = 12340):
+        self.http_port = http_port
+        self._lock = threading.Lock()
+        self._state = "idle"
+        self._message = "Wrapper Lite has not been checked yet."
+        self._warning: str | None = None
+        self._error: str | None = None
+        self._details: deque[str] = deque(maxlen=12)
+        self._code_event = threading.Event()
+        self._pending_code: str | None = None
+        self._busy = False
+
+    def _set(self, state: str, message: str, *, warning: str | None = None, error: str | None = None):
+        with self._lock:
+            self._state = state
+            self._message = message
+            if warning is not None:
+                self._warning = warning or None
+            if error is not None:
+                self._error = error or None
+
+    def _log(self, line: str):
+        cleaned = _sanitize_line(line)
+        if not cleaned:
+            return
+        with self._lock:
+            self._details.append(cleaned)
+
+    def _snapshot(self, state: str, message: str, *, authenticated: bool, running: bool, warning: str | None = None, error: str | None = None) -> dict:
+        with self._lock:
+            details = list(self._details)
+            warn = warning if warning is not None else self._warning
+            err = error if error is not None else self._error
+        return {
+            "state": state,
+            "message": message,
+            "warning": warn,
+            "error": err,
+            "details": details,
+            "authenticated": authenticated,
+            "running": running,
+        }
+
+    def status(self) -> dict:
+        with self._lock:
+            busy = self._busy
+            state = self._state
+            message = self._message
+        if busy:
+            return self._snapshot(state, message, authenticated=False, running=False)
+        if not SETUP_QEMU_PATH.exists():
+            return self._snapshot(
+                "unavailable",
+                "Wrapper Lite launcher is not installed in this environment.",
+                authenticated=False,
+                running=False,
+                error="Missing scripts/wrappers/setup_qemu.py.",
+            )
+        try:
+            sq = _load_setup_qemu()
+            ready, authenticated = sq.wrapper_status(self.http_port)
+        except Exception as exc:
+            return self._snapshot(
+                "error",
+                "Could not reach Wrapper Lite status.",
+                authenticated=False,
+                running=False,
+                error=str(exc),
+            )
+        accel_warn = (
+            "Running QEMU in software (TCG) mode without /dev/kvm; boot and sign-in may take 15–45 seconds."
+            if _default_accel() == "tcg"
+            else None
+        )
+        if ready and authenticated:
+            return self._snapshot(
+                "ready",
+                f"Wrapper Lite is running and signed in on 127.0.0.1:{self.http_port}.",
+                authenticated=True,
+                running=True,
+                warning=accel_warn,
+                error="",
+            )
+        if ready:
+            return self._snapshot(
+                "needs_login",
+                "Wrapper Lite is running. Sign in with your Apple ID below.",
+                authenticated=False,
+                running=True,
+                warning=accel_warn,
+            )
+        return self._snapshot(
+            state if state == "error" else "stopped",
+            message if state == "error" else "Wrapper Lite is stopped.",
+            authenticated=False,
+            running=False,
+            warning=accel_warn,
+        )
+
+    def ensure_started(self) -> dict:
+        with self._lock:
+            if self._busy:
+                return self._snapshot(self._state, self._message, authenticated=False, running=False)
+            self._busy = True
+            self._state = "starting"
+            self._message = "Preparing Wrapper Lite..."
+            self._error = None
+            self._details.clear()
+        threading.Thread(target=self._run_start, daemon=True).start()
+        return self._snapshot("starting", "Preparing Wrapper Lite...", authenticated=False, running=False)
+
+    def _run_start(self):
+        try:
+            sq = _load_setup_qemu()
+            ready, authenticated = sq.wrapper_status(self.http_port)
+            if ready:
+                self._set(
+                    "ready" if authenticated else "needs_login",
+                    "Wrapper Lite is running." if authenticated else "Wrapper Lite is running. Sign in with your Apple ID.",
+                    error="",
+                )
+                return
+            self._set("installing", "Installing/checking Wrapper Lite runtime...")
+            self._log("Checking Wrapper Lite QEMU runtime package...")
+            sq.install()
+            accel = _default_accel()
+            warn = (
+                "Running in TCG software emulation mode (no /dev/kvm). Startup can take up to a minute."
+                if accel == "tcg"
+                else ""
+            )
+            self._set("starting", f"Starting Wrapper Lite ({accel})...", warning=warn)
+            self._log(f"Launching Wrapper Lite QEMU ({accel}) on port {self.http_port}...")
+            sq.start(self.http_port, accel)
+            authenticated = sq.wait_ready(self.http_port, timeout=180)
+            if authenticated:
+                self._set("ready", "Wrapper Lite is running and signed in.", error="")
+            else:
+                self._set("needs_login", "Wrapper Lite is running. Sign in with your Apple ID.", error="")
+        except Exception as exc:
+            self._log(f"Startup error: {exc}")
+            self._set("error", "Wrapper Lite failed to start.", error=str(exc))
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def start_login(self, username: str, password: str) -> dict:
+        username = (username or "").strip()
+        if not username or re.search(r"[:\r\n]", username) or not password:
+            raise ValueError("Enter a valid Apple ID email and password.")
+        if re.search(r"[\r\n]", password):
+            raise ValueError("Password cannot contain newlines.")
+        with self._lock:
+            if self._busy:
+                raise RuntimeError(f"Wrapper is busy ({self._state}): {self._message}")
+            self._busy = True
+            self._state = "logging_in"
+            self._message = "Starting Apple sign-in session..."
+            self._error = None
+            self._details.clear()
+            self._pending_code = None
+            self._code_event.clear()
+        threading.Thread(target=self._run_login, args=(username, password), daemon=True).start()
+        return self._snapshot("logging_in", "Starting Apple sign-in session...", authenticated=False, running=False)
+
+    def submit_2fa(self, code: str) -> dict:
+        cleaned = re.sub(r"\s+", "", code or "")
+        if not re.fullmatch(r"\d{6}", cleaned):
+            raise ValueError("Enter the 6-digit Apple verification code.")
+        with self._lock:
+            if self._state != "awaiting_2fa":
+                raise RuntimeError("Wrapper is not waiting for a 2FA code.")
+            self._pending_code = cleaned
+            self._state = "logging_in"
+            self._message = "Submitting verification code..."
+            self._error = None
+            self._code_event.set()
+        return self._snapshot("logging_in", "Submitting verification code...", authenticated=False, running=False)
+
+    def _run_login(self, username: str, password: str):
+        sq = None
+        process = None
+        connection = None
+        try:
+            sq = _load_setup_qemu()
+            self._set("installing", "Checking Wrapper Lite runtime...")
+            self._log("Checking Wrapper Lite QEMU runtime...")
+            sq.install()
+            accel = _default_accel()
+            warn = (
+                "Running sign-in guest in TCG mode (no /dev/kvm). Booting may take 15–45 seconds."
+                if accel == "tcg"
+                else ""
+            )
+            self._set("logging_in", f"Stopping running Wrapper Lite before sign-in...", warning=warn)
+            self._log("Stopping existing Wrapper Lite instance if running...")
+            try:
+                sq.stop()
+            except Exception:
+                pass
+            for _ in range(20):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    if probe.connect_ex(("127.0.0.1", self.http_port)) != 0:
+                        break
+                time.sleep(0.25)
+            self._set("logging_in", f"Booting Wrapper Lite sign-in guest ({accel})...", warning=warn)
+            self._log(f"Starting QEMU sign-in guest ({accel})...")
+            process = sq.start(self.http_port, accel, login=True)
+            deadline = time.time() + 20
+            while connection is None:
+                if process.poll() is not None:
+                    raise RuntimeError("QEMU exited before its login console became available.")
+                try:
+                    connection = socket.create_connection(("127.0.0.1", process.serial_port), timeout=1)
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError("QEMU login console did not become available.") from None
+                    time.sleep(0.1)
+            connection.settimeout(None)
+            sent = complete = False
+            codes = 0
+            last_guest_error = ""
+            for line in sq.serial_lines(connection, timeout=300):
+                if "[apmyx]" in line or "2FA:" in line or "error" in line.lower() or "fail" in line.lower():
+                    self._log(line)
+                if any(tok in line.lower() for tok in ("invalid", "incorrect", "locked", "denied", "failed", "error")):
+                    if "[apmyx]" not in line:
+                        last_guest_error = _sanitize_line(line)
+                if not sent and "[apmyx] credentials-ready" in line:
+                    connection.sendall(f"{username}\n{password}\n".encode("utf-8"))
+                    password = ""
+                    sent = True
+                    self._set("logging_in", "Signing in with Apple...")
+                if re.search(r"2FA:\s*true", line):
+                    codes += 1
+                    if codes > 3:
+                        raise RuntimeError("Apple verification did not complete after 3 attempts.")
+                    self._code_event.clear()
+                    with self._lock:
+                        self._pending_code = None
+                    retry_warn = (
+                        f"Previous verification code was not accepted. Attempt {codes} of 3."
+                        if codes > 1
+                        else warn
+                    )
+                    self._set(
+                        "awaiting_2fa",
+                        "Apple requested a 6-digit verification code. Enter it below.",
+                        warning=retry_warn,
+                    )
+                    if not self._code_event.wait(timeout=240):
+                        raise RuntimeError("Timed out waiting for Apple 2FA verification code.")
+                    with self._lock:
+                        code = self._pending_code or ""
+                        self._pending_code = None
+                    connection.sendall(f"{code}\n".encode("ascii"))
+                if "[apmyx] login-complete" in line:
+                    complete = True
+                if "[apmyx] login-failed" in line or "[apmyx] session-disk-failed" in line:
+                    detail = f" ({last_guest_error})" if last_guest_error else ""
+                    raise RuntimeError(
+                        f"Apple sign-in failed{detail}. Check your Apple ID, password, and account status."
+                    )
+            process.wait(timeout=30)
+            if not (sent and complete and process.returncode == 0):
+                detail = f" ({last_guest_error})" if last_guest_error else ""
+                raise RuntimeError(f"Apple sign-in did not complete cleanly{detail}.")
+            self._set("starting", "Sign-in succeeded! Starting Wrapper Lite service...", error="")
+            self._log("Sign-in complete; starting persistent Wrapper Lite service...")
+            sq.start(self.http_port, accel)
+            authenticated = sq.wait_ready(self.http_port, timeout=180)
+            if authenticated:
+                self._set("ready", "Signed in to Apple and Wrapper Lite is ready.", error="")
+            else:
+                self._set(
+                    "error",
+                    "Wrapper Lite restarted but is not authenticated.",
+                    error="Session was not accepted after restart. Try signing in again.",
+                )
+        except Exception as exc:
+            self._log(f"Sign-in error: {exc}")
+            self._set("error", "Apple sign-in failed.", error=str(exc))
+        finally:
+            password = ""
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+            if process is not None and process.poll() is None and sq is not None:
+                try:
+                    sq.stop()
+                except Exception:
+                    pass
+            with self._lock:
+                self._busy = False

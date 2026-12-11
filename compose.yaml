@@ -1,0 +1,18 @@
+services:
+  apmyx-web:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      APMYX_WEB_USER: ${APMYX_WEB_USER:-admin}
+      APMYX_WEB_PASSWORD: ${APMYX_WEB_PASSWORD:-admin}
+      APMYX_DATA_DIR: /var/lib/apmyx
+      APMYX_MUSIC_DIR: /music
+      APMYX_STOREFRONT: ${APMYX_STOREFRONT:-us}
+      APMYX_AUTOSTART_WRAPPER: "1"
+      APMYX_WRAPPER_RUNTIME: /var/lib/apmyx/wrapper-lite-qemu
+    volumes:
+      - ./build/local-data:/var/lib/apmyx
+      - ./build/local-music:/music
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -9,7 +10,12 @@ import re
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import requests
 
 from backend.router.common import BackendError, snapshot
 from src.core.bridge_client import consume, request_for, start_process, terminate_tree
@@ -18,6 +24,7 @@ from . import apple
 from .store import Store
 
 LOGGER = logging.getLogger("apmyx.web")
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 def data_dir():
@@ -82,24 +89,100 @@ def default_settings():
             "alac-max": 192000,
             "atmos-max": 2768,
             "mv-max": 2160,
+            "wrapper-v2-url": "http://127.0.0.1",
+            "wrapper-v2-decrypt-host": "127.0.0.1",
+            "wrapper-v2-decrypt-port": 10020,
             "queue-max-attempts": 3,
             "queue-retry-interval": 60,
+            "queue-retry-multiplier": 2,
+            "quiet-hours-enabled": False,
+            "quiet-hours-start": "23:00",
+            "quiet-hours-end": "07:00",
+            "quiet-hours-tz": "UTC",
+            "notify-webhook-url": "",
         },
     )
     return settings
 
 
+def parse_hhmm(value: str) -> int:
+    match = _HHMM_RE.fullmatch(str(value or "").strip())
+    if not match:
+        raise ValueError("Time must be in HH:MM 24-hour format (00:00 to 23:59).")
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def validate_timezone(tz_name: str) -> str:
+    clean = str(tz_name or "").strip()
+    if not clean:
+        raise ValueError("Timezone is required.")
+    try:
+        ZoneInfo(clean)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Unknown IANA timezone: {clean}") from exc
+    return clean
+
+
+def is_quiet_hours(settings: dict, now: float | None = None) -> bool:
+    if not settings or not settings.get("quiet-hours-enabled"):
+        return False
+    try:
+        start_min = parse_hhmm(settings.get("quiet-hours-start", "23:00"))
+        end_min = parse_hhmm(settings.get("quiet-hours-end", "07:00"))
+        tz_name = validate_timezone(settings.get("quiet-hours-tz", "UTC"))
+    except ValueError:
+        return False
+    if start_min == end_min:
+        return False
+    ts = time.time() if now is None else now
+    dt = datetime.fromtimestamp(ts, tz=ZoneInfo(tz_name))
+    current_min = dt.hour * 60 + dt.minute
+    if start_min < end_min:
+        return start_min <= current_min < end_min
+    return current_min >= start_min or current_min < end_min
+
+
+def validate_webhook_url(url: str) -> str:
+    clean = str(url or "").strip()
+    if not clean:
+        return ""
+    parts = urlsplit(clean)
+    if parts.scheme not in {"http", "https"}:
+        raise ValueError("Webhook URL must use http or https.")
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Webhook URL must include a hostname.")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+        raise ValueError("Webhook URL cannot target local hostnames.")
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None and (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        raise ValueError("Webhook URL cannot target private, loopback, or link-local addresses.")
+    return clean
+
+
 class WebService:
-    def __init__(self, store=None, catalog_snapshot=None, bridge_runner=None):
+    def __init__(self, store=None, catalog_snapshot=None, bridge_runner=None, notify_hook=None):
         self.store = store or Store(data_dir() / "state.sqlite3")
         self.catalog_snapshot = catalog_snapshot or apple.playlist_snapshot
         self.bridge_runner = bridge_runner
+        self.notify_hook = notify_hook
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread = None
         self._active_lock = threading.Lock()
         self._active = {}
         self._progress = {}
+        self._scanning_watches = set()
 
     def job_progress(self, job_id):
         with self._active_lock:
@@ -131,26 +214,82 @@ class WebService:
     def wake(self):
         self._wake.set()
 
-    def _run(self):
-        while not self._stop.is_set():
-            did_work = False
-            for watch in self.store.due_watches():
-                if self._stop.is_set():
-                    break
-                try:
-                    playlist, tracks = self.catalog_snapshot(watch)
-                    name = (playlist.get("attributes") or {}).get("name") or watch["name"]
-                    self.store.observe_snapshot(
-                        {**watch, "name": name}, tracks
-                    )
-                except Exception as exc:
-                    LOGGER.exception("Playlist scan failed for watch %s", watch["id"])
-                    self.store.fail_watch_scan(watch["id"], self._friendly_error(exc))
+    def _scan_watch(self, watch) -> bool:
+        watch_id = watch["id"]
+        with self._active_lock:
+            if watch_id in self._scanning_watches:
+                return False
+            self._scanning_watches.add(watch_id)
+        started_at = time.time()
+        try:
+            playlist, tracks = self.catalog_snapshot(watch)
+            name = (playlist.get("attributes") or {}).get("name") or watch["name"]
+            self.store.observe_snapshot(
+                {**watch, "name": name}, tracks, started_at=started_at
+            )
+            latest = self.store.list_watch_runs(watch_id, limit=1)
+            if latest:
+                run = latest[0]
+                if run["new_count"] > 0 or run["error_count"] > 0:
+                    self._notify_watch_run({**watch, "name": name}, run)
+        except Exception as exc:
+            LOGGER.exception("Playlist scan failed for watch %s", watch_id)
+            self.store.fail_watch_scan(
+                watch_id, self._friendly_error(exc), started_at=started_at
+            )
+            latest = self.store.list_watch_runs(watch_id, limit=1)
+            if latest:
+                self._notify_watch_run(watch, latest[0])
+        finally:
+            with self._active_lock:
+                self._scanning_watches.discard(watch_id)
+        return True
+
+    def _notify_watch_run(self, watch, run):
+        payload = {
+            "event": "watch_run",
+            "watch_id": watch["id"],
+            "watch_name": watch.get("name") or "",
+            "status": run.get("status"),
+            "new_count": run.get("new_count", 0),
+            "duplicate_count": run.get("duplicate_count", 0),
+            "error_count": run.get("error_count", 0),
+            "error_message": run.get("error_message"),
+            "started_at": run.get("started_at"),
+            "finished_at": run.get("finished_at"),
+        }
+        if self.notify_hook:
+            try:
+                self.notify_hook(payload)
+            except Exception:
+                LOGGER.exception("Notification hook failed for watch %s", watch["id"])
+            return
+        webhook_url = (load_settings().get("notify-webhook-url") or "").strip()
+        if not webhook_url:
+            return
+        try:
+            validated = validate_webhook_url(webhook_url)
+            requests.post(validated, json=payload, timeout=10)
+        except Exception:
+            LOGGER.exception("Webhook notification failed for watch %s", watch["id"])
+
+    def _step(self, now=None) -> bool:
+        did_work = False
+        for watch in self.store.due_watches(now=now):
+            if self._stop.is_set():
+                break
+            if self._scan_watch(watch):
                 did_work = True
-            job = self.store.claim_job()
+        if not is_quiet_hours(load_settings(), now=now):
+            job = self.store.claim_job(now=now)
             if job:
                 did_work = True
                 self._run_job(job)
+        return did_work
+
+    def _run(self):
+        while not self._stop.is_set():
+            did_work = self._step()
             if not did_work:
                 self._wake.wait(timeout=2)
                 self._wake.clear()
@@ -265,6 +404,7 @@ class WebService:
             retryable=retryable,
             max_attempts=cfg.get("queue-max-attempts", 3),
             retry_delay=cfg.get("queue-retry-interval", 60),
+            retry_multiplier=cfg.get("queue-retry-multiplier", 2),
         )
 
     def cancel(self, job_id):
@@ -314,4 +454,3 @@ def validate_output_settings(settings):
             raise ValueError(f"{key} must remain inside the mounted music directory ({root}).")
         settings[key] = str(path)
     return settings
-

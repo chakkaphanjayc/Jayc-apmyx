@@ -1,4 +1,4 @@
-"""Durable watch, queue, and delivery state for the web service."""
+"""Durable watch, queue, profile, and delivery state for the web service."""
 
 from __future__ import annotations
 
@@ -27,11 +27,18 @@ def _profile(settings):
             "watch-quality",
         }
     }
-    profile["quality"] = settings.get("watch-quality", "ALAC")
+    profile["quality"] = settings.get("watch-quality") or settings.get("quality") or "ALAC"
     return profile
 
 
+def _track_dedupe_key(track_id, settings):
+    return hashlib.sha256(
+        f"{track_id}\0{_json(_profile(settings))}".encode("utf-8")
+    ).hexdigest()
+
+
 MAX_JOB_ATTEMPTS = 3
+SCHEMA_VERSION = 2
 
 
 class Store:
@@ -53,73 +60,221 @@ class Store:
             connection.close()
 
     def initialize(self):
-        with self.connect() as db:
-            db.executescript(
-                """
-                PRAGMA journal_mode = WAL;
-                CREATE TABLE IF NOT EXISTS watches (
-                    id TEXT PRIMARY KEY,
-                    url TEXT NOT NULL,
-                    kind TEXT NOT NULL DEFAULT 'catalog',
-                    name TEXT NOT NULL DEFAULT '',
-                    interval_seconds INTEGER NOT NULL DEFAULT 900,
-                    enabled INTEGER NOT NULL DEFAULT 1,
-                    baseline_done INTEGER NOT NULL DEFAULT 0,
-                    backfill_next INTEGER NOT NULL DEFAULT 0,
-                    next_poll REAL NOT NULL DEFAULT 0,
-                    last_checked REAL,
-                    last_error TEXT,
-                    settings_json TEXT NOT NULL,
-                    created REAL NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS watch_tracks (
-                    watch_id TEXT NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
-                    track_id TEXT NOT NULL,
-                    track_json TEXT NOT NULL,
-                    first_seen REAL NOT NULL,
-                    delivered REAL,
-                    PRIMARY KEY (watch_id, track_id)
-                );
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY,
-                    track_id TEXT,
-                    watch_id TEXT REFERENCES watches(id) ON DELETE SET NULL,
-                    request_json TEXT NOT NULL,
-                    dedupe_key TEXT NOT NULL UNIQUE,
-                    state TEXT NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    available_at REAL NOT NULL,
-                    error TEXT,
-                    created REAL NOT NULL,
-                    updated REAL NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available_at, created);
-                CREATE INDEX IF NOT EXISTS watches_due ON watches(enabled, next_poll);
-                """
-            )
-            # A process killed during a bridge call must leave work restartable.
-            db.execute(
-                """UPDATE jobs SET state='pending', attempts=MAX(0,attempts-1),
-                   updated=? WHERE state='running'""",
-                (time.time(),),
-            )
+        connection = sqlite3.connect(self.path, timeout=30)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 30000")
+            with connection:
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version < 1:
+                    self._migrate_v1(connection)
+                    connection.execute("PRAGMA user_version = 1")
+                if version < 2:
+                    self._migrate_v2(connection)
+                    connection.execute("PRAGMA user_version = 2")
+                self._ensure_library_index(connection)
+                # A process killed during a bridge call must leave work restartable.
+                connection.execute(
+                    """UPDATE jobs SET state='pending', attempts=MAX(0,attempts-1),
+                       updated=? WHERE state='running'""",
+                    (time.time(),),
+                )
+        finally:
+            connection.close()
 
-    def create_watch(self, url, kind, name, interval_seconds, settings):
+    @staticmethod
+    def _migrate_v1(db):
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS watches (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'catalog',
+                name TEXT NOT NULL DEFAULT '',
+                interval_seconds INTEGER NOT NULL DEFAULT 900,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                baseline_done INTEGER NOT NULL DEFAULT 0,
+                backfill_next INTEGER NOT NULL DEFAULT 0,
+                next_poll REAL NOT NULL DEFAULT 0,
+                last_checked REAL,
+                last_error TEXT,
+                settings_json TEXT NOT NULL,
+                created REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS watch_tracks (
+                watch_id TEXT NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+                track_id TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                first_seen REAL NOT NULL,
+                delivered REAL,
+                PRIMARY KEY (watch_id, track_id)
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                track_id TEXT,
+                watch_id TEXT REFERENCES watches(id) ON DELETE SET NULL,
+                request_json TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                available_at REAL NOT NULL,
+                error TEXT,
+                created REAL NOT NULL,
+                updated REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available_at, created);
+            CREATE INDEX IF NOT EXISTS watches_due ON watches(enabled, next_poll);
+            """
+        )
+
+    @staticmethod
+    def _migrate_v2(db):
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                settings_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watch_runs (
+                id TEXT PRIMARY KEY,
+                watch_id TEXT NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                status TEXT NOT NULL,
+                new_count INTEGER NOT NULL DEFAULT 0,
+                duplicate_count INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT
+            )
+            """
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS watch_runs_by_watch ON watch_runs(watch_id, started_at DESC)"
+        )
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(watches)").fetchall()
+        }
+        if "profile_id" not in columns:
+            db.execute("ALTER TABLE watches ADD COLUMN profile_id TEXT REFERENCES profiles(id) ON DELETE SET NULL")
+
+    @staticmethod
+    def _ensure_library_index(db):
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS library_index (
+                rel_path TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                track_id TEXT,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT NOT NULL,
+                codec TEXT NOT NULL DEFAULT '',
+                quality_tier TEXT NOT NULL DEFAULT 'unknown',
+                is_lossless INTEGER NOT NULL DEFAULT 0,
+                below_lossless INTEGER NOT NULL DEFAULT 0,
+                bitrate INTEGER,
+                sample_rate INTEGER,
+                bits_per_sample INTEGER,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS library_index_below_lossless
+                ON library_index(below_lossless, quality_tier);
+            """
+        )
+
+    # ---- Profiles ----
+
+    @staticmethod
+    def _profile_row(row):
+        item = dict(row)
+        item["settings"] = json.loads(item.pop("settings_json"))
+        return item
+
+    def create_profile(self, name, settings):
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Profile name is required.")
+        profile_id = uuid.uuid4().hex
+        now = time.time()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO profiles (id, name, settings_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (profile_id, clean_name, _json(settings or {}), now, now),
+            )
+            row = db.execute("SELECT * FROM profiles WHERE id=?", (profile_id,)).fetchone()
+            return self._profile_row(row)
+
+    def list_profiles(self):
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM profiles ORDER BY name ASC, created_at ASC").fetchall()
+            return [self._profile_row(row) for row in rows]
+
+    def get_profile(self, profile_id):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM profiles WHERE id=?", (profile_id,)).fetchone()
+            return self._profile_row(row) if row else None
+
+    def update_profile(self, profile_id, name=None, settings=None):
+        now = time.time()
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM profiles WHERE id=?", (profile_id,)).fetchone()
+            if not row:
+                return None
+            new_name = row["name"] if name is None else name.strip()
+            if not new_name:
+                raise ValueError("Profile name is required.")
+            new_settings_json = row["settings_json"] if settings is None else _json(settings)
+            db.execute(
+                """UPDATE profiles SET name=?, settings_json=?, updated_at=? WHERE id=?""",
+                (new_name, new_settings_json, now, profile_id),
+            )
+            updated = db.execute("SELECT * FROM profiles WHERE id=?", (profile_id,)).fetchone()
+            return self._profile_row(updated)
+
+    def delete_profile(self, profile_id):
+        with self.connect() as db:
+            return db.execute("DELETE FROM profiles WHERE id=?", (profile_id,)).rowcount == 1
+
+    # ---- Watches & Watch Runs ----
+
+    def create_watch(self, url, kind, name, interval_seconds, settings, profile_id=None):
         watch_id = uuid.uuid4().hex
         now = time.time()
         with self.connect() as db:
             db.execute(
                 """INSERT INTO watches
-                   (id,url,kind,name,interval_seconds,next_poll,settings_json,created)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (watch_id, url, kind, name, interval_seconds, now, _json(settings), now),
+                   (id,url,kind,name,interval_seconds,next_poll,settings_json,created,profile_id)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (watch_id, url, kind, name, interval_seconds, now, _json(settings), now, profile_id),
             )
         return watch_id
 
     def list_watches(self):
         with self.connect() as db:
             rows = db.execute("SELECT * FROM watches ORDER BY created DESC").fetchall()
-            return [self._watch(row) for row in rows]
+            watches = []
+            for row in rows:
+                item = self._watch(row)
+                last_run = db.execute(
+                    "SELECT * FROM watch_runs WHERE watch_id=? ORDER BY started_at DESC LIMIT 1",
+                    (item["id"],),
+                ).fetchone()
+                item["last_run"] = dict(last_run) if last_run else None
+                item["next_check_at"] = item["next_poll"] if item["enabled"] else None
+                watches.append(item)
+            return watches
 
     @staticmethod
     def _watch(row):
@@ -135,7 +290,24 @@ class Store:
     def get_watch(self, watch_id):
         with self.connect() as db:
             row = db.execute("SELECT * FROM watches WHERE id=?", (watch_id,)).fetchone()
-            return self._watch(row) if row else None
+            if not row:
+                return None
+            item = self._watch(row)
+            last_run = db.execute(
+                "SELECT * FROM watch_runs WHERE watch_id=? ORDER BY started_at DESC LIMIT 1",
+                (watch_id,),
+            ).fetchone()
+            item["last_run"] = dict(last_run) if last_run else None
+            item["next_check_at"] = item["next_poll"] if item["enabled"] else None
+            return item
+
+    def list_watch_runs(self, watch_id, limit=50):
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM watch_runs WHERE watch_id=? ORDER BY started_at DESC LIMIT ?",
+                (watch_id, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def set_watch_enabled(self, watch_id, enabled):
         with self.connect() as db:
@@ -147,6 +319,7 @@ class Store:
     def delete_watch(self, watch_id):
         with self.connect() as db:
             db.execute("DELETE FROM watch_tracks WHERE watch_id=?", (watch_id,))
+            db.execute("DELETE FROM watch_runs WHERE watch_id=?", (watch_id,))
             return db.execute("DELETE FROM watches WHERE id=?", (watch_id,)).rowcount == 1
 
     def request_poll(self, watch_id, backfill=False):
@@ -168,14 +341,64 @@ class Store:
             ).fetchall()
             return [self._watch(row) for row in rows]
 
-    def observe_snapshot(self, watch, tracks, now=None):
-        """Commit a complete scan and its queued work atomically."""
+    def preview_backfill(self, watch, tracks):
+        """Read-only dry-run backfill preview; does not mutate DB state."""
+        would_queue = []
+        already_seen = []
+        unmapped = []
+        with self.connect() as db:
+            current = db.execute(
+                "SELECT settings_json FROM watches WHERE id=?",
+                (watch["id"],),
+            ).fetchone()
+            if not current:
+                return {"dry_run": True, "would_queue": [], "already_seen": [], "unmapped": []}
+            settings = json.loads(current["settings_json"])
+            for track in tracks:
+                track_id = str(track.get("id") or "")
+                if not track_id or not self._track_is_downloadable(track):
+                    unmapped.append({
+                        "id": track_id,
+                        "name": track.get("name") or track_id,
+                        "reason": "No catalog mapping",
+                    })
+                    continue
+                dedupe = _track_dedupe_key(track_id, settings)
+                prior = db.execute(
+                    "SELECT id, state FROM jobs WHERE dedupe_key=?", (dedupe,)
+                ).fetchone()
+                if prior:
+                    already_seen.append({
+                        "id": track_id,
+                        "name": track.get("name") or track_id,
+                        "url": track.get("url"),
+                        "job_id": prior["id"],
+                        "job_state": prior["state"],
+                    })
+                else:
+                    would_queue.append({
+                        "id": track_id,
+                        "name": track.get("name") or track_id,
+                        "url": track.get("url"),
+                        "quality": settings.get("watch-quality", "ALAC"),
+                    })
+        return {
+            "dry_run": True,
+            "would_queue": would_queue,
+            "already_seen": already_seen,
+            "unmapped": unmapped,
+        }
+
+    def observe_snapshot(self, watch, tracks, now=None, started_at=None):
+        """Commit a complete scan, watch run record, and its queued work atomically."""
         now = time.time() if now is None else now
+        started_at = now if started_at is None else started_at
         jobs_added = 0
+        duplicate_count = 0
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute(
-                "SELECT baseline_done,backfill_next,settings_json FROM watches WHERE id=?",
+                "SELECT baseline_done,backfill_next,settings_json,profile_id FROM watches WHERE id=?",
                 (watch["id"],),
             ).fetchone()
             if not current:
@@ -201,7 +424,10 @@ class Store:
                            VALUES (?,?,?,?)""",
                         (watch["id"], track_id, _json(track), now),
                     )
-                if (not baseline and not backfill) or (previous and not enqueue_all):
+                if not baseline and not backfill:
+                    continue
+                if previous and not enqueue_all:
+                    duplicate_count += 1
                     continue
                 request = {
                     "operation": "download",
@@ -210,10 +436,11 @@ class Store:
                     "track_ids": [track_id],
                     "settings": settings,
                 }
-                profile = _profile(settings)
-                dedupe = hashlib.sha256(
-                    f"{track_id}\0{_json(profile)}".encode("utf-8")
-                ).hexdigest()
+                if current["profile_id"]:
+                    request["profile_id"] = current["profile_id"]
+                if settings.get("profile-name"):
+                    request["profile_name"] = settings["profile-name"]
+                dedupe = _track_dedupe_key(track_id, settings)
                 cursor = db.execute(
                     """INSERT OR IGNORE INTO jobs
                        (id,track_id,watch_id,request_json,dedupe_key,state,available_at,created,updated)
@@ -231,6 +458,7 @@ class Store:
                 )
                 jobs_added += cursor.rowcount
                 if not cursor.rowcount:
+                    duplicate_count += 1
                     prior = db.execute(
                         "SELECT state FROM jobs WHERE dedupe_key=?", (dedupe,)
                     ).fetchone()
@@ -240,12 +468,29 @@ class Store:
                                WHERE watch_id=? AND track_id=?""",
                             (now, watch["id"], track_id),
                         )
+            error_msg = f"{unmapped} track(s) have no catalog mapping." if unmapped else None
             db.execute(
                 """UPDATE watches
                    SET baseline_done=1,backfill_next=0,last_checked=?,last_error=?,
-                       next_poll=? WHERE id=?""",
-                (now, f"{unmapped} track(s) have no catalog mapping." if unmapped else None,
+                       name=?,next_poll=? WHERE id=?""",
+                (now, error_msg, watch.get("name") or "",
                  now + int(watch["interval_seconds"]), watch["id"]),
+            )
+            db.execute(
+                """INSERT INTO watch_runs
+                   (id,watch_id,started_at,finished_at,status,new_count,duplicate_count,error_count,error_message)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    uuid.uuid4().hex,
+                    watch["id"],
+                    started_at,
+                    now,
+                    "ok",
+                    jobs_added,
+                    duplicate_count,
+                    unmapped,
+                    error_msg,
+                ),
             )
         return {"baseline": not baseline, "queued": jobs_added}
 
@@ -262,13 +507,31 @@ class Store:
             in {"music.apple.com", "classical.music.apple.com", "beta.music.apple.com"}
         )
 
-    def fail_watch_scan(self, watch_id, error, now=None):
+    def fail_watch_scan(self, watch_id, error, now=None, started_at=None):
         now = time.time() if now is None else now
+        started_at = now if started_at is None else started_at
+        msg = str(error)[:1000]
         with self.connect() as db:
             db.execute(
                 """UPDATE watches SET last_error=?, next_poll=?
                    WHERE id=?""",
-                (str(error)[:1000], now + 900, watch_id),
+                (msg, now + 900, watch_id),
+            )
+            db.execute(
+                """INSERT INTO watch_runs
+                   (id,watch_id,started_at,finished_at,status,new_count,duplicate_count,error_count,error_message)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    uuid.uuid4().hex,
+                    watch_id,
+                    started_at,
+                    now,
+                    "error",
+                    0,
+                    0,
+                    1,
+                    msg,
+                ),
             )
 
     def enqueue(self, request, dedupe_key=None, track_id=None, watch_id=None):
@@ -292,6 +555,21 @@ class Store:
             )
         return job_id
 
+    def has_active_job(self, url, quality="ALAC", profile_id=None):
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT request_json FROM jobs WHERE state IN ('pending','running')"
+            ).fetchall()
+            for row in rows:
+                req = json.loads(row["request_json"])
+                if (
+                    req.get("url") == url
+                    and (req.get("quality") or "ALAC") == (quality or "ALAC")
+                    and req.get("profile_id") == profile_id
+                ):
+                    return True
+            return False
+
     def claim_job(self, now=None):
         now = time.time() if now is None else now
         with self.connect() as db:
@@ -312,10 +590,11 @@ class Store:
             result["request"] = json.loads(result.pop("request_json"))
             return result
 
-    def finish_job(self, job_id, success, error=None, retryable=False, skipped=False, max_attempts=MAX_JOB_ATTEMPTS, retry_delay=60, now=None):
+    def finish_job(self, job_id, success, error=None, retryable=False, skipped=False, max_attempts=MAX_JOB_ATTEMPTS, retry_delay=60, retry_multiplier=2, now=None):
         now = time.time() if now is None else now
         limit = max(1, int(max_attempts or MAX_JOB_ATTEMPTS))
         base_delay = max(10, int(retry_delay or 60))
+        multiplier = max(1, min(5, int(retry_multiplier or 2)))
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -335,9 +614,7 @@ class Store:
                     watches = db.execute("SELECT id,settings_json FROM watches").fetchall()
                     for watch in watches:
                         settings = json.loads(watch["settings_json"])
-                        profile_key = hashlib.sha256(
-                            f"{row['track_id']}\0{_json(_profile(settings))}".encode("utf-8")
-                        ).hexdigest()
+                        profile_key = _track_dedupe_key(row["track_id"], settings)
                         if job and profile_key == job["dedupe_key"]:
                             db.execute(
                                 """UPDATE watch_tracks SET delivered=COALESCE(delivered,?)
@@ -350,7 +627,7 @@ class Store:
                     (f"Skipped: {error}"[:1000], now, job_id),
                 )
             elif retryable and row["attempts"] < limit:
-                delay = min(86400, base_delay * (2 ** max(0, row["attempts"] - 1)))
+                delay = min(86400, base_delay * (multiplier ** max(0, row["attempts"] - 1)))
                 db.execute(
                     """UPDATE jobs SET state='pending',error=?,available_at=?,updated=?
                        WHERE id=?""",
@@ -383,6 +660,32 @@ class Store:
                    WHERE id=? AND state IN ('failed','skipped','cancelled')""",
                 (now, now, job_id),
             ).rowcount == 1
+
+    def retry_jobs(self, job_ids):
+        now = time.time()
+        retried = []
+        with self.connect() as db:
+            for job_id in dict.fromkeys(job_ids):
+                changed = db.execute(
+                    """UPDATE jobs SET state='pending',attempts=0,error=NULL,available_at=?,updated=?
+                       WHERE id=? AND state IN ('failed','skipped','cancelled')""",
+                    (now, now, job_id),
+                ).rowcount
+                if changed == 1:
+                    retried.append(job_id)
+        return retried
+
+    def delete_jobs(self, job_ids):
+        deleted = []
+        with self.connect() as db:
+            for job_id in dict.fromkeys(job_ids):
+                changed = db.execute(
+                    """DELETE FROM jobs WHERE id=? AND state != 'running'""",
+                    (job_id,),
+                ).rowcount
+                if changed == 1:
+                    deleted.append(job_id)
+        return deleted
 
     def cancel_pending_job(self, job_id):
         with self.connect() as db:
@@ -417,4 +720,75 @@ class Store:
         with self.connect() as db:
             row = db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
             return row["state"] if row else None
+
+    # ---- Library Index ----
+
+    def get_library_index_map(self):
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM library_index").fetchall()
+            result = {}
+            for row in rows:
+                item = dict(row)
+                item["is_lossless"] = bool(item["is_lossless"])
+                item["below_lossless"] = bool(item["below_lossless"])
+                result[item["rel_path"]] = item
+            return result
+
+    def sync_library_index(self, upserts, missing_paths=(), rebuild=False):
+        now = time.time()
+        with self.connect() as db:
+            if rebuild:
+                db.execute("DELETE FROM library_index")
+            elif missing_paths:
+                db.executemany(
+                    "DELETE FROM library_index WHERE rel_path=?",
+                    [(rel_path,) for rel_path in missing_paths],
+                )
+            if upserts:
+                db.executemany(
+                    """INSERT INTO library_index (
+                           rel_path, mtime_ns, size_bytes, track_id, title, artist, album,
+                           codec, quality_tier, is_lossless, below_lossless,
+                           bitrate, sample_rate, bits_per_sample, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(rel_path) DO UPDATE SET
+                           mtime_ns=excluded.mtime_ns,
+                           size_bytes=excluded.size_bytes,
+                           track_id=excluded.track_id,
+                           title=excluded.title,
+                           artist=excluded.artist,
+                           album=excluded.album,
+                           codec=excluded.codec,
+                           quality_tier=excluded.quality_tier,
+                           is_lossless=excluded.is_lossless,
+                           below_lossless=excluded.below_lossless,
+                           bitrate=excluded.bitrate,
+                           sample_rate=excluded.sample_rate,
+                           bits_per_sample=excluded.bits_per_sample,
+                           updated_at=excluded.updated_at""",
+                    [
+                        (
+                            entry["rel_path"],
+                            int(entry["mtime_ns"]),
+                            int(entry["size_bytes"]),
+                            entry.get("track_id"),
+                            entry["title"],
+                            entry["artist"],
+                            entry["album"],
+                            entry.get("codec") or "",
+                            entry.get("quality_tier") or "unknown",
+                            int(bool(entry.get("is_lossless"))),
+                            int(bool(entry.get("below_lossless"))),
+                            entry.get("bitrate"),
+                            entry.get("sample_rate"),
+                            entry.get("bits_per_sample"),
+                            now,
+                        )
+                        for entry in upserts
+                    ],
+                )
+
+    def clear_library_index(self):
+        with self.connect() as db:
+            db.execute("DELETE FROM library_index")
 

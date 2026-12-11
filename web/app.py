@@ -5,18 +5,23 @@ from __future__ import annotations
 import hmac
 import os
 import re
+import shutil
+import sqlite3
 import tempfile
 import time
 import unicodedata
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Response
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from backend.router.common import BackendError
@@ -33,8 +38,11 @@ from .service import (
     default_settings,
     load_settings,
     music_dir,
+    parse_hhmm,
     save_settings,
     validate_output_settings,
+    validate_timezone,
+    validate_webhook_url,
 )
 
 
@@ -87,18 +95,147 @@ class MediaRequest(BaseModel):
 
 
 class DownloadRequest(MediaRequest):
-    quality: str = "ALAC"
+    quality: str | None = None
+    profile_id: str | None = None
+    storefront: str | None = None
     track_ids: list[str] | None = None
     title: str | None = None
     artist: str | None = None
     artwork_url: str | None = None
 
 
+class ProfileCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    settings: dict = Field(default_factory=dict)
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    settings: dict | None = None
+
+
+class BatchPasteRequest(BaseModel):
+    urls_text: str = Field(..., min_length=1, max_length=50000)
+    quality: str | None = None
+    profile_id: str | None = None
+    storefront: str | None = None
+
+
+class BackfillRequest(BaseModel):
+    dry_run: bool = False
+
+
+SECRET_SETTING_KEYS = ("applemusicdecrypt-api-key", "media-user-token")
+FOLDER_SETTING_KEYS = (
+    "alac-save-folder",
+    "aac-save-folder",
+    "atmos-save-folder",
+    "mv-save-folder",
+    "output-dir",
+)
+MAX_DIRECT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+MAX_DIRECT_DOWNLOAD_FILES = 200
+
+
+def _validate_media_url(url: str) -> str:
+    try:
+        apple.validate_music_url(url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return str(url).strip()
+
+
+def _redact_settings(settings: dict | None) -> dict | None:
+    if not isinstance(settings, dict):
+        return settings
+    for secret in SECRET_SETTING_KEYS:
+        if settings.get(secret):
+            settings[secret] = "[configured]"
+    return settings
+
+
+def _redact_watch(watch: dict | None) -> dict | None:
+    if isinstance(watch, dict):
+        _redact_settings(watch.get("settings"))
+    return watch
+
+
+def _redact_profile(profile: dict | None) -> dict | None:
+    if isinstance(profile, dict):
+        _redact_settings(profile.get("settings"))
+    return profile
+
+
+def _resolve_profile_settings(
+    base_settings: dict,
+    profile_id: str | None = None,
+    override_settings: dict | None = None,
+    explicit_quality: str | None = None,
+    validate_paths: bool = True,
+) -> tuple[dict, str, dict | None]:
+    resolved = dict(base_settings)
+    profile = None
+    if profile_id:
+        profile = service.store.get_profile(profile_id)
+        if not profile:
+            raise HTTPException(404, "Profile not found.")
+        for key, value in (profile.get("settings") or {}).items():
+            if value is not None:
+                resolved[key] = value
+        resolved["profile-id"] = profile["id"]
+        resolved["profile-name"] = profile["name"]
+    if override_settings:
+        for key, value in override_settings.items():
+            if value is not None:
+                resolved[key] = value
+    quality = (
+        explicit_quality
+        or (profile["settings"].get("watch-quality") if profile else None)
+        or (profile["settings"].get("quality") if profile else None)
+        or "ALAC"
+    )
+    if validate_paths:
+        resolved = validate_output_settings(resolved)
+    return resolved, quality, profile
+
+
+def _settings_reference_folder(settings: dict | None, target: Path) -> str | None:
+    if not isinstance(settings, dict):
+        return None
+    for key in FOLDER_SETTING_KEYS:
+        raw = settings.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            configured = Path(raw).expanduser().resolve()
+        except (OSError, ValueError):
+            continue
+        if configured.is_relative_to(target):
+            return key
+    return None
+
+
+def _find_folder_rename_conflict(target: Path) -> str | None:
+    if key := _settings_reference_folder(current_settings(), target):
+        return f"Cannot rename folder because it is used by current settings ({key}). Update your output folder settings first."
+    for watch in service.store.list_watches():
+        if _settings_reference_folder(watch.get("settings"), target):
+            label = watch.get("name") or watch.get("id")
+            return f"Cannot rename folder because it is referenced by watch '{label}'."
+    for job in service.store.list_jobs(limit=1000):
+        if job.get("state") in {"pending", "running"}:
+            request = job.get("request") or {}
+            if _settings_reference_folder(request.get("settings"), target):
+                return "Cannot rename folder while a pending or running job targets it."
+    return None
+
+
 class WatchRequest(BaseModel):
     url: str = ""
     kind: str = "catalog"
     interval_seconds: int = Field(default=900, ge=60, le=86400)
-    quality: str = "ALAC"
+    quality: str | None = None
+    profile_id: str | None = None
 
 
 class WatchControl(BaseModel):
@@ -168,6 +305,17 @@ def search(body: SearchRequest):
         raise HTTPException(422, "Storefront must be a two-letter code.")
     try:
         return apple.search(body.term.strip(), storefront, offset=body.offset)
+    except Exception as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/discover/suggestions", dependencies=[Depends(require_login)])
+def discover_suggestions(storefront: str = "us"):
+    clean_storefront = storefront.strip().lower()
+    if not re.fullmatch(r"[a-z]{2}", clean_storefront):
+        raise HTTPException(422, "Storefront must be a two-letter code.")
+    try:
+        return apple.suggestions(clean_storefront)
     except Exception as exc:
         raise HTTPException(502, str(exc)) from exc
 
@@ -252,18 +400,28 @@ def probe_stream(body: MediaRequest):
 
 
 @app.post("/api/download", dependencies=[Depends(require_login)])
+@app.post("/api/downloads", dependencies=[Depends(require_login)])
 def download(body: DownloadRequest):
     require_music_mount()
     try:
         apple.validate_music_url(body.url)
-        settings = validate_output_settings(body.settings or current_settings())
+        settings, quality, profile = _resolve_profile_settings(
+            current_settings(),
+            profile_id=body.profile_id,
+            override_settings=body.settings,
+            explicit_quality=body.quality,
+            validate_paths=True,
+        )
         request = request_for(
             "download",
             body.url,
             settings,
-            quality=body.quality,
+            quality=quality,
             **({"track_ids": body.track_ids} if body.track_ids is not None else {}),
         )
+        if profile:
+            request["profile_id"] = profile["id"]
+            request["profile_name"] = profile["name"]
         if body.title:
             request["title"] = body.title
         if body.artist:
@@ -277,16 +435,156 @@ def download(body: DownloadRequest):
         raise HTTPException(400, str(exc)) from exc
 
 
+class BatchJobsRequest(BaseModel):
+    job_ids: list[str] = Field(..., min_length=1, max_length=200)
+
+
+def _default_max_attempts() -> int:
+    raw = current_settings().get("queue-max-attempts", 3)
+    try:
+        return max(1, int(raw or 3))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _enrich_job(record: dict, default_max: int | None = None) -> dict:
+    if default_max is None:
+        default_max = _default_max_attempts()
+    request = record.get("request") or {}
+    job_settings = request.get("settings") or {}
+    try:
+        max_attempts = max(1, int(job_settings.get("queue-max-attempts") or default_max))
+    except (TypeError, ValueError):
+        max_attempts = default_max
+    record["progress"] = service.job_progress(record["id"])
+    record["max_attempts"] = max_attempts
+    record["next_run_at"] = record.get("available_at") if record.get("state") == "pending" else None
+    _redact_settings(request.get("settings"))
+    return record
+
+
 @app.get("/api/jobs", dependencies=[Depends(require_login)])
 def jobs():
-    records = service.store.list_jobs()
-    for record in records:
-        record["progress"] = service.job_progress(record["id"])
-        settings = record["request"].get("settings", {})
-        for secret in ("applemusicdecrypt-api-key", "media-user-token"):
-            if settings.get(secret):
-                settings[secret] = "[configured]"
+    default_max = _default_max_attempts()
+    records = [_enrich_job(record, default_max) for record in service.store.list_jobs()]
     return {"jobs": records}
+
+
+@app.post("/api/jobs/batch-paste", dependencies=[Depends(require_login)])
+def batch_paste_jobs(body: BatchPasteRequest):
+    require_music_mount()
+    try:
+        resolved_settings, quality, profile = _resolve_profile_settings(
+            current_settings(),
+            profile_id=body.profile_id,
+            explicit_quality=body.quality,
+            validate_paths=True,
+        )
+        if body.storefront:
+            sf = body.storefront.strip().lower()
+            if len(sf) != 2 or not sf.isascii() or not sf.isalpha():
+                raise HTTPException(422, "Storefront must be a two-letter code.")
+            resolved_settings["storefront"] = sf
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    seen_in_batch: set[str] = set()
+    queued = []
+    invalid = []
+    duplicate_skipped = []
+
+    for raw_line in body.urls_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line in seen_in_batch:
+            duplicate_skipped.append(line)
+            continue
+        seen_in_batch.add(line)
+        try:
+            url = _validate_media_url(line)
+        except HTTPException as exc:
+            invalid.append({"url": line, "error": exc.detail})
+            continue
+        if service.store.has_active_job(url, quality=quality, profile_id=body.profile_id):
+            duplicate_skipped.append(url)
+            continue
+        job_settings = dict(resolved_settings)
+        request = request_for("download", url, job_settings, quality=quality)
+        if profile:
+            request["profile_id"] = profile["id"]
+            request["profile_name"] = profile["name"]
+        job_id = service.store.enqueue(request)
+        queued.append({"id": job_id, "url": url, "state": "pending"})
+
+    if queued:
+        service.wake()
+    return {
+        "queued": queued,
+        "invalid": invalid,
+        "duplicate_skipped": duplicate_skipped,
+    }
+
+
+@app.post("/api/jobs/batch-retry", dependencies=[Depends(require_login)])
+def batch_retry_jobs(body: BatchJobsRequest):
+    unique_ids = list(dict.fromkeys(body.job_ids))
+    retried = service.store.retry_jobs(unique_ids)
+    retried_set = set(retried)
+    skipped = [job_id for job_id in unique_ids if job_id not in retried_set]
+    if retried:
+        service.wake()
+    default_max = _default_max_attempts()
+    jobs_by_id = {job["id"]: job for job in service.store.list_jobs(limit=1000)}
+    updated_jobs = [
+        _enrich_job(jobs_by_id[job_id], default_max)
+        for job_id in unique_ids
+        if job_id in jobs_by_id
+    ]
+    return {
+        "updated": len(retried),
+        "retried": retried,
+        "skipped": skipped,
+        "jobs": updated_jobs,
+    }
+
+
+@app.post("/api/jobs/batch-cancel", dependencies=[Depends(require_login)])
+def batch_cancel_jobs(body: BatchJobsRequest):
+    unique_ids = list(dict.fromkeys(body.job_ids))
+    cancelled = []
+    skipped = []
+    for job_id in unique_ids:
+        if service.cancel(job_id):
+            cancelled.append(job_id)
+        else:
+            skipped.append(job_id)
+    default_max = _default_max_attempts()
+    jobs_by_id = {job["id"]: job for job in service.store.list_jobs(limit=1000)}
+    updated_jobs = [
+        _enrich_job(jobs_by_id[job_id], default_max)
+        for job_id in unique_ids
+        if job_id in jobs_by_id
+    ]
+    return {
+        "updated": len(cancelled),
+        "cancelled": cancelled,
+        "skipped": skipped,
+        "jobs": updated_jobs,
+    }
+
+
+@app.post("/api/jobs/batch-delete", dependencies=[Depends(require_login)])
+def batch_delete_jobs(body: BatchJobsRequest):
+    unique_ids = list(dict.fromkeys(body.job_ids))
+    deleted = service.store.delete_jobs(unique_ids)
+    deleted_set = set(deleted)
+    skipped = [job_id for job_id in unique_ids if job_id not in deleted_set]
+    return {
+        "updated": len(deleted),
+        "deleted": deleted,
+        "skipped": skipped,
+    }
 
 
 @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_login)])
@@ -304,9 +602,55 @@ def retry_job(job_id: str):
     return {"id": job_id, "state": "pending"}
 
 
+@app.get("/api/profiles", dependencies=[Depends(require_login)])
+def list_profiles():
+    return {"profiles": [_redact_profile(profile) for profile in service.store.list_profiles()]}
+
+
+@app.post("/api/profiles", dependencies=[Depends(require_login)])
+def create_profile(body: ProfileCreateRequest):
+    if not isinstance(body.settings, dict):
+        raise HTTPException(422, "Profile settings must be an object.")
+    try:
+        validate_output_settings({**current_settings(), **body.settings})
+        profile = service.store.create_profile(body.name, body.settings)
+        return {"profile": _redact_profile(profile)}
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "A profile with this name already exists.") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.patch("/api/profiles/{profile_id}", dependencies=[Depends(require_login)])
+def update_profile(profile_id: str, body: ProfileUpdateRequest):
+    if body.settings is not None:
+        if not isinstance(body.settings, dict):
+            raise HTTPException(422, "Profile settings must be an object.")
+        try:
+            validate_output_settings({**current_settings(), **body.settings})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    try:
+        updated = service.store.update_profile(profile_id, name=body.name, settings=body.settings)
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "A profile with this name already exists.") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not updated:
+        raise HTTPException(404, "Profile not found.")
+    return {"profile": _redact_profile(updated)}
+
+
+@app.delete("/api/profiles/{profile_id}", dependencies=[Depends(require_login)])
+def delete_profile(profile_id: str):
+    if not service.store.delete_profile(profile_id):
+        raise HTTPException(404, "Profile not found.")
+    return {"deleted": profile_id}
+
+
 @app.get("/api/watches", dependencies=[Depends(require_login)])
 def watches():
-    return {"watches": service.store.list_watches()}
+    return {"watches": [_redact_watch(watch) for watch in service.store.list_watches()]}
 
 
 @app.post("/api/watches", dependencies=[Depends(require_login)])
@@ -315,7 +659,12 @@ def create_watch(body: WatchRequest):
     if body.kind not in {"catalog", "library", "favorites"}:
         raise HTTPException(400, "Invalid watch source.")
     try:
-        settings = validate_output_settings(current_settings())
+        settings, quality, profile = _resolve_profile_settings(
+            current_settings(),
+            profile_id=body.profile_id,
+            explicit_quality=body.quality,
+            validate_paths=True,
+        )
         url = body.url
         if body.kind == "favorites":
             favorite = apple.favorite_songs_availability(settings)
@@ -325,7 +674,7 @@ def create_watch(body: WatchRequest):
         parts = apple.validate_music_url(url)
         if "/playlist/" not in parts.path:
             raise ValueError("Paste an Apple Music playlist link.")
-        settings["watch-quality"] = body.quality
+        settings["watch-quality"] = quality
         if body.kind == "library" and settings.get("wrapper") != "wrapper-v2":
             raise ValueError("Authenticated library watches currently require Wrapper v2.")
         name = "Apple Music playlist"
@@ -335,11 +684,39 @@ def create_watch(body: WatchRequest):
             name,
             body.interval_seconds,
             settings,
+            profile_id=profile["id"] if profile else None,
         )
         service.wake()
         return {"id": watch_id, "state": "baseline_pending"}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/watches/{watch_id}/runs", dependencies=[Depends(require_login)])
+def list_watch_runs(watch_id: str, limit: int = 50):
+    if not service.store.get_watch(watch_id):
+        raise HTTPException(404, "Watch not found.")
+    return {"runs": service.store.list_watch_runs(watch_id, limit=max(1, min(200, limit)))}
+
+
+@app.post("/api/watches/{watch_id}/backfill", dependencies=[Depends(require_login)])
+def backfill_watch(
+    watch_id: str,
+    dry_run: bool = False,
+    body: BackfillRequest | None = Body(default=None),
+):
+    watch = service.store.get_watch(watch_id)
+    if not watch:
+        raise HTTPException(404, "Watch not found.")
+    is_dry_run = dry_run or bool(body and body.dry_run)
+    if is_dry_run:
+        try:
+            _playlist, tracks = service.catalog_snapshot(watch)
+        except Exception as exc:
+            raise HTTPException(502, service._friendly_error(exc)) from exc
+        return service.store.preview_backfill(watch, tracks)
+    service.scan_watch(watch_id, backfill=True)
+    return {"watch": _redact_watch(service.store.get_watch(watch_id)), "backfill_queued": True}
 
 
 @app.patch("/api/watches/{watch_id}", dependencies=[Depends(require_login)])
@@ -353,7 +730,7 @@ def control_watch(watch_id: str, body: WatchControl):
         service.scan_watch(watch_id, backfill=True)
     elif body.enabled is not False:
         service.scan_watch(watch_id)
-    return {"watch": service.store.get_watch(watch_id)}
+    return {"watch": _redact_watch(service.store.get_watch(watch_id))}
 
 
 @app.delete("/api/watches/{watch_id}", dependencies=[Depends(require_login)])
@@ -443,6 +820,24 @@ def put_settings(body: SettingsRequest):
             low, high = INTEGER_RANGES[key]
             if type(value) is not int or not low <= value <= high:
                 raise HTTPException(422, f"{key} must be an integer from {low} to {high}.")
+        if key == "quiet-hours-enabled" and value is not None:
+            if type(value) is not bool:
+                raise HTTPException(422, "quiet-hours-enabled must be a boolean.")
+        if key in ("quiet-hours-start", "quiet-hours-end") and value is not None:
+            try:
+                parse_hhmm(value)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        if key == "quiet-hours-tz" and value is not None:
+            try:
+                value = validate_timezone(value)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        if key == "notify-webhook-url" and value is not None:
+            try:
+                value = validate_webhook_url(value)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         if value is None:
             settings.pop(key, None)
         else:
@@ -454,13 +849,137 @@ def put_settings(body: SettingsRequest):
 
         queue_max = settings.get("queue-max-attempts", 3)
         queue_retry = settings.get("queue-retry-interval", 60)
+        queue_mult = settings.get("queue-retry-multiplier", 2)
+        if not str(settings.get("wrapper-v2-url") or "").strip():
+            settings["wrapper-v2-url"] = "http://127.0.0.1"
         settings = snapshot(settings)
         settings["queue-max-attempts"] = max(1, min(20, int(queue_max)))
         settings["queue-retry-interval"] = max(10, min(86400, int(queue_retry)))
+        settings["queue-retry-multiplier"] = max(1, min(5, int(queue_mult)))
     except (ValueError, BackendError) as exc:
         raise HTTPException(400, str(exc)) from exc
     save_settings(settings)
     return {"saved": True}
+
+
+_TEMPLATE_SAMPLE_VALUES = {
+    "UrlArtistName": "Daft Punk",
+    "ArtistName": "Daft Punk",
+    "ArtistId": "5468295",
+    "AlbumName": "Random Access Memories",
+    "AlbumId": "617154241",
+    "ReleaseYear": "2013",
+    "ReleaseDate": "2013-05-17",
+    "UPC": "886443927087",
+    "Copyright": "2013 Columbia Records",
+    "RecordLabel": "Columbia",
+    "Quality": "24-bit/88.2kHz ALAC",
+    "Codec": "ALAC",
+    "Tag": "[E]",
+    "TrackNumber": "08",
+    "SongNumber": "08",
+    "DiscNumber": "1",
+    "SongName": "Get Lucky (feat. Pharrell Williams)",
+    "SongId": "617154366",
+    "PlaylistName": "Electronic Essentials",
+    "PlaylistId": "pl.u-6mo4lN8tB9",
+    "VideoName": "Instant Crush",
+    "VideoID": "782461844",
+}
+
+
+def _validate_template_value(value: str, allowed_tokens: set[str]) -> list[str]:
+    issues = []
+    if ".." in re.split(r"[/\\]", value):
+        issues.append("Path traversal ('..') is not allowed.")
+    names = re.findall(r"\{([^{}]+)\}", value)
+    if value.count("{") != len(names) or value.count("}") != len(names):
+        issues.append("Malformed template brace syntax.")
+    unknown = [f"{{{name}}}" for name in names if f"{{{name}}}" not in allowed_tokens]
+    if unknown:
+        issues.append(f"Unknown token(s): {', '.join(dict.fromkeys(unknown))}.")
+    return issues
+
+
+def _render_template_value(template: str) -> str:
+    return re.sub(
+        r"\{([^{}]+)\}",
+        lambda match: _TEMPLATE_SAMPLE_VALUES.get(match.group(1), match.group(0)),
+        template,
+    )
+
+
+def _join_rendered_path(base: str, segments: list[str], filename: str, ext: str) -> str:
+    parts = [base.rstrip("/\\")]
+    for segment in segments:
+        cleaned = _render_template_value(segment).strip().strip("/\\")
+        if cleaned:
+            parts.append(cleaned)
+    leaf = _render_template_value(filename).strip().strip("/\\")
+    parts.append(f"{leaf}{ext}")
+    return "/".join(parts)
+
+
+@app.post("/api/settings/preview-templates", dependencies=[Depends(require_login)])
+def preview_templates(body: SettingsRequest):
+    from src.ui.settings_schema import PLACEHOLDERS
+
+    merged = current_settings()
+    for key, value in body.settings.items():
+        if value is not None:
+            merged[key] = value
+
+    errors: dict[str, list[str]] = {}
+    root = music_dir().resolve()
+    for folder_key in ("alac-save-folder", "aac-save-folder", "atmos-save-folder", "mv-save-folder"):
+        raw_folder = merged.get(folder_key)
+        if not isinstance(raw_folder, str) or not raw_folder.strip():
+            continue
+        if ".." in re.split(r"[/\\]", raw_folder):
+            errors.setdefault(folder_key, []).append("Path traversal ('..') is not allowed.")
+            continue
+        try:
+            resolved = Path(raw_folder).expanduser().resolve()
+        except (OSError, ValueError):
+            errors.setdefault(folder_key, []).append("Invalid folder path.")
+            continue
+        if not resolved.is_relative_to(root):
+            errors.setdefault(folder_key, []).append(
+                f"{folder_key} must remain inside the mounted music directory ({root})."
+            )
+
+    for template_key, allowed_list in PLACEHOLDERS.items():
+        raw_tpl = merged.get(template_key, "")
+        if raw_tpl is None:
+            raw_tpl = ""
+        if not isinstance(raw_tpl, str):
+            errors.setdefault(template_key, []).append("Template must be a string.")
+            continue
+        if issues := _validate_template_value(raw_tpl, set(allowed_list)):
+            errors.setdefault(template_key, []).extend(issues)
+
+    artist_fmt = str(merged.get("artist-folder-format") or "")
+    album_fmt = str(merged.get("album-folder-format") or "")
+    song_fmt = str(merged.get("song-file-format") or "{TrackNumber}. {SongName}")
+    playlist_fmt = str(merged.get("playlist-folder-format") or "")
+    playlist_song_fmt = str(merged.get("playlist-song-file-format") or "") or song_fmt
+    mv_fmt = str(merged.get("mv-file-format") or "{ArtistName} - {VideoName} ({ReleaseYear})")
+
+    alac_base = str(merged.get("alac-save-folder") or (root / "ALAC"))
+    mv_base = str(merged.get("mv-save-folder") or (root / "Music Videos"))
+
+    previews = {
+        "album_song": _join_rendered_path(alac_base, [artist_fmt, album_fmt], song_fmt, ".m4a"),
+        "playlist_song": _join_rendered_path(alac_base, [playlist_fmt], playlist_song_fmt, ".m4a"),
+        "music_video": _join_rendered_path(mv_base, [artist_fmt], mv_fmt, ".mp4"),
+    }
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "previews": previews,
+        "allowed_tokens": PLACEHOLDERS,
+    }
 
 
 class MusicDirRequest(BaseModel):
@@ -536,6 +1055,8 @@ def rename_music_dir(payload: MusicDirRenameRequest):
     dst = (src.parent / cleaned).resolve()
     if not dst.is_relative_to(root) or dst.exists():
         raise HTTPException(400, "Target folder is invalid or already exists.")
+    if conflict := _find_folder_rename_conflict(src):
+        raise HTTPException(409, conflict)
     src.rename(dst)
     return {"path": str(dst)}
 
@@ -614,24 +1135,30 @@ def library_file(filepath: str):
 
 @app.post("/api/direct-download", dependencies=[Depends(require_login)])
 async def direct_download(payload: DownloadRequest):
-    import io
-    import zipfile
-
     url = _validate_media_url(payload.url)
-    settings = current_settings()
-    settings["storefront"] = payload.storefront or settings.get("storefront") or "us"
+    settings, quality, _profile = _resolve_profile_settings(
+        current_settings(),
+        profile_id=payload.profile_id,
+        override_settings=payload.settings,
+        explicit_quality=payload.quality,
+        validate_paths=False,
+    )
+    storefront = (payload.storefront or settings.get("storefront") or "us").strip().lower()
+    if len(storefront) != 2 or not storefront.isascii() or not storefront.isalpha():
+        raise HTTPException(422, "Storefront must be a two-letter code.")
+    settings["storefront"] = storefront
 
     def _run_temp():
-        with tempfile.TemporaryDirectory(prefix="apmyx-direct-") as tmp:
-            temp_root = Path(tmp)
+        temp_root = Path(tempfile.mkdtemp(prefix="apmyx-direct-"))
+        try:
             for key in ("alac-save-folder", "aac-save-folder", "atmos-save-folder", "mv-save-folder"):
                 settings[key] = str(temp_root)
             request = request_for(
                 "download",
                 url=url,
-                quality=payload.quality,
-                track_ids=payload.track_ids,
                 settings=settings,
+                quality=quality,
+                **({"track_ids": payload.track_ids} if payload.track_ids is not None else {}),
             )
             artifacts = []
 
@@ -639,75 +1166,321 @@ async def direct_download(payload: DownloadRequest):
                 if event.get("event") == "artifact" and event.get("path"):
                     artifacts.append(Path(event["path"]))
 
-            run_request(request, callback=on_event)
-            files = [p for p in artifacts if p.is_file() and p.stat().st_size > 0]
+            result = run_request(request, callback=on_event)
+            if not artifacts and isinstance(result, dict):
+                for item in result.get("artifacts", []):
+                    if isinstance(item, dict) and (p := item.get("path") or item.get("final_path")):
+                        artifacts.append(Path(p))
+            files = list(dict.fromkeys(p for p in artifacts if p.is_file() and p.stat().st_size > 0))
             if not files:
                 files = [
                     p
                     for p in sorted(temp_root.rglob("*"))
-                    if p.is_file() and p.suffix.lower() in {".m4a", ".mp3", ".flac", ".mp4", ".mov", ".lrc", ".ttml"}
+                    if p.is_file()
+                    and p.stat().st_size > 0
+                    and p.suffix.lower() in {".m4a", ".mp3", ".flac", ".mp4", ".mov", ".lrc", ".ttml"}
                 ]
             if not files:
                 raise BackendError("download_failed", "No downloadable files were produced.", False)
+            total_bytes = sum(file_path.stat().st_size for file_path in files)
+            if len(files) > MAX_DIRECT_DOWNLOAD_FILES or total_bytes > MAX_DIRECT_DOWNLOAD_BYTES:
+                raise HTTPException(
+                    413,
+                    "Direct download exceeds the maximum size or track count; queue it to the library instead.",
+                )
             if len(files) == 1:
-                return files[0].name, files[0].read_bytes(), "application/octet-stream"
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                return temp_root, files[0], files[0].name, "application/octet-stream"
+            zip_path = temp_root / "apmyx-download.zip"
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 for file_path in files:
-                    arcname = str(file_path.relative_to(temp_root)) if file_path.is_relative_to(temp_root) else file_path.name
+                    arcname = (
+                        str(file_path.relative_to(temp_root))
+                        if file_path.is_relative_to(temp_root)
+                        else file_path.name
+                    )
                     zf.write(file_path, arcname)
-            return "apmyx-download.zip", buf.getvalue(), "application/zip"
+            return temp_root, zip_path, "apmyx-download.zip", "application/zip"
+        except Exception:
+            shutil.rmtree(temp_root, ignore_errors=True)
+            raise
 
     try:
-        filename, content, media_type = await run_in_threadpool(_run_temp)
-    except BackendError as exc:
+        temp_root, file_path, filename, media_type = await run_in_threadpool(_run_temp)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (BackendError, OSError) as exc:
         raise HTTPException(502, str(exc)) from exc
     safe_name = filename.replace('"', "")
-    return Response(
-        content=content,
+    return FileResponse(
+        file_path,
+        filename=safe_name,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        background=BackgroundTask(shutil.rmtree, temp_root, ignore_errors=True),
     )
 
 
-@app.get("/api/library", dependencies=[Depends(require_login)])
-def local_library():
-    require_music_mount()
-    try:
-        from mutagen import File
-    except ImportError as exc:
-        raise HTTPException(503, "Install the project's Python requirements first.") from exc
-    supported = {".m4a", ".mp3", ".flac", ".opus", ".ogg"}
-    result = []
-    root = music_dir().resolve()
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in supported or not path.resolve().is_relative_to(root):
-            continue
+_SUPPORTED_AUDIO_EXTENSIONS = {".m4a", ".mp3", ".flac", ".opus", ".ogg"}
+_LYRIC_EXTENSIONS = {".lrc", ".ttml", ".txt"}
+
+
+def _classify_audio_quality(suffix: str, info) -> tuple[str, str, bool, bool]:
+    raw_codec = str(getattr(info, "codec", "") or "").lower()
+    codec_desc = str(getattr(info, "codec_description", "") or "")
+    if suffix == ".flac":
+        return "FLAC", "lossless", True, False
+    if suffix == ".mp3":
+        return "MP3", "lossy", False, True
+    if suffix == ".opus":
+        return "Opus", "lossy", False, True
+    if suffix == ".ogg":
+        return "Vorbis", "lossy", False, True
+    if suffix == ".m4a":
+        if raw_codec.startswith("alac") or codec_desc.upper() == "ALAC":
+            return "ALAC", "lossless", True, False
+        if (
+            raw_codec.startswith(("ec-3", "ac-3", "ac-4"))
+            or "atmos" in codec_desc.lower()
+            or "dolby" in codec_desc.lower()
+        ):
+            return codec_desc or raw_codec.upper() or "Atmos", "atmos", False, False
+        if raw_codec.startswith("mp4a") or "aac" in codec_desc.lower():
+            return codec_desc or "AAC", "lossy", False, True
+        return codec_desc or raw_codec.upper() or "M4A", "unknown", False, False
+    return suffix.lstrip(".").upper() or "UNKNOWN", "unknown", False, False
+
+
+def _parse_audio_metadata(path: Path, rel_path: str, mtime_ns: int, size_bytes: int) -> dict | None:
+    from mutagen import File
+    from mutagen.mp4 import MP4
+
+    suffix = path.suffix.lower()
+    track_id = None
+    title = None
+    artist = None
+    album = None
+    info = None
+
+    if suffix == ".m4a":
         try:
+            mp4 = MP4(path)
+            info = getattr(mp4, "info", None)
+            title = (mp4.get("©nam") or [None])[0]
+            artist = (mp4.get("©ART") or [None])[0]
+            album = (mp4.get("©alb") or [None])[0]
+            ids = mp4.get("cnID", [])
+            if ids and str(ids[0]).isdigit():
+                track_id = str(ids[0])
+        except Exception:
+            mp4 = None
+        if info is None:
             audio = File(path, easy=True)
             if not audio:
-                continue
-            track_id = None
-            if path.suffix.lower() == ".m4a":
-                from mutagen.mp4 import MP4
+                return None
+            info = getattr(audio, "info", None)
+            title = title or (audio.get("title") or [path.stem])[0]
+            artist = artist or (audio.get("artist") or ["Unknown Artist"])[0]
+            album = album or (audio.get("album") or ["Unknown Album"])[0]
+    else:
+        audio = File(path, easy=True)
+        if not audio:
+            return None
+        info = getattr(audio, "info", None)
+        title = (audio.get("title") or [path.stem])[0]
+        artist = (audio.get("artist") or ["Unknown Artist"])[0]
+        album = (audio.get("album") or ["Unknown Album"])[0]
 
-                ids = MP4(path).get("cnID", [])
-                if ids and str(ids[0]).isdigit():
-                    track_id = str(ids[0])
-            base = path.with_suffix("")
-            result.append(
-                {
-                    "filepath": str(path),
-                    "track_id": track_id,
-                    "title": (audio.get("title") or [path.stem])[0],
-                    "artist": (audio.get("artist") or ["Unknown Artist"])[0],
-                    "album": (audio.get("album") or ["Unknown Album"])[0],
-                    "has_lyrics": any(Path(str(base) + ext).is_file() for ext in (".lrc", ".ttml", ".txt")),
-                }
-            )
-        except Exception:
+    codec, quality_tier, is_lossless, below_lossless = _classify_audio_quality(suffix, info)
+    bitrate = getattr(info, "bitrate", None)
+    sample_rate = getattr(info, "sample_rate", None)
+    bits_per_sample = getattr(info, "bits_per_sample", None)
+
+    return {
+        "rel_path": rel_path,
+        "mtime_ns": mtime_ns,
+        "size_bytes": size_bytes,
+        "track_id": track_id,
+        "title": str(title or path.stem),
+        "artist": str(artist or "Unknown Artist"),
+        "album": str(album or "Unknown Album"),
+        "codec": codec,
+        "quality_tier": quality_tier,
+        "is_lossless": is_lossless,
+        "below_lossless": below_lossless,
+        "bitrate": int(bitrate) if isinstance(bitrate, (int, float)) else None,
+        "sample_rate": int(sample_rate) if isinstance(sample_rate, (int, float)) else None,
+        "bits_per_sample": int(bits_per_sample) if isinstance(bits_per_sample, (int, float)) else None,
+    }
+
+
+def _walk_library_files(root: Path) -> tuple[list[tuple[str, Path, int, int]], set[tuple[str, str]]]:
+    audio_files: list[tuple[str, Path, int, int]] = []
+    lyric_stems: set[tuple[str, str]] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            resolved = Path(entry.path).resolve()
+                            if not resolved.is_relative_to(root):
+                                continue
+                            if resolved.is_file():
+                                suffix = resolved.suffix.lower()
+                                if suffix in _LYRIC_EXTENSIONS:
+                                    lyric_stems.add((str(Path(entry.path).parent), Path(entry.name).stem))
+                                elif suffix in _SUPPORTED_AUDIO_EXTENSIONS:
+                                    st = resolved.stat()
+                                    rel = Path(entry.path).relative_to(root).as_posix()
+                                    audio_files.append((rel, Path(entry.path), st.st_mtime_ns, st.st_size))
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            suffix = Path(entry.name).suffix.lower()
+                            if suffix in _LYRIC_EXTENSIONS:
+                                lyric_stems.add((str(current), Path(entry.name).stem))
+                            elif suffix in _SUPPORTED_AUDIO_EXTENSIONS:
+                                st = entry.stat(follow_symlinks=False)
+                                rel = Path(entry.path).relative_to(root).as_posix()
+                                audio_files.append((rel, Path(entry.path), st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
+        except OSError:
             continue
-    return {"tracks": result}
+    audio_files.sort(key=lambda item: item[0])
+    return audio_files, lyric_stems
+
+
+def _build_quality_summary(tracks: list[dict]) -> dict:
+    lossless_count = 0
+    atmos_count = 0
+    lossy_count = 0
+    unknown_count = 0
+    below_target_count = 0
+    by_codec: dict[str, int] = {}
+
+    for track in tracks:
+        tier = track.get("quality_tier") or "unknown"
+        if tier == "lossless":
+            lossless_count += 1
+        elif tier == "atmos":
+            atmos_count += 1
+        elif tier == "lossy":
+            lossy_count += 1
+        else:
+            unknown_count += 1
+        if track.get("below_lossless"):
+            below_target_count += 1
+        codec = track.get("codec") or "Unknown"
+        by_codec[codec] = by_codec.get(codec, 0) + 1
+
+    return {
+        "target": "lossless",
+        "total_tracks": len(tracks),
+        "lossless_count": lossless_count,
+        "atmos_count": atmos_count,
+        "lossy_count": lossy_count,
+        "unknown_count": unknown_count,
+        "below_target_count": below_target_count,
+        "by_codec": by_codec,
+    }
+
+
+def _scan_library(rebuild: bool = False) -> dict:
+    require_music_mount()
+    try:
+        import mutagen  # noqa: F401
+    except ImportError as exc:
+        raise HTTPException(503, "Install the project's Python requirements first.") from exc
+
+    root = music_dir().resolve()
+    audio_files, lyric_stems = _walk_library_files(root)
+    existing = {} if rebuild else service.store.get_library_index_map()
+
+    present_paths: set[str] = set()
+    upserts: list[dict] = []
+    tracks: list[dict] = []
+    cache_hits = 0
+    parsed = 0
+
+    for rel_path, path, mtime_ns, size_bytes in audio_files:
+        present_paths.add(rel_path)
+        cached = existing.get(rel_path)
+        if (
+            not rebuild
+            and cached is not None
+            and cached["mtime_ns"] == mtime_ns
+            and cached["size_bytes"] == size_bytes
+        ):
+            entry = cached
+            cache_hits += 1
+        else:
+            try:
+                entry = _parse_audio_metadata(path, rel_path, mtime_ns, size_bytes)
+            except Exception:
+                continue
+            if entry is None:
+                continue
+            upserts.append(entry)
+            parsed += 1
+
+        tracks.append(
+            {
+                "filepath": str(path),
+                "rel_path": rel_path,
+                "track_id": entry["track_id"],
+                "title": entry["title"],
+                "artist": entry["artist"],
+                "album": entry["album"],
+                "codec": entry["codec"],
+                "quality_tier": entry["quality_tier"],
+                "is_lossless": bool(entry["is_lossless"]),
+                "below_lossless": bool(entry["below_lossless"]),
+                "bitrate": entry["bitrate"],
+                "sample_rate": entry["sample_rate"],
+                "bits_per_sample": entry["bits_per_sample"],
+                "has_lyrics": (str(path.parent), path.stem) in lyric_stems,
+            }
+        )
+
+    missing_paths = [rel for rel in existing if rel not in present_paths] if not rebuild else []
+    if rebuild or upserts or missing_paths:
+        service.store.sync_library_index(upserts, missing_paths=missing_paths, rebuild=rebuild)
+
+    return {
+        "tracks": tracks,
+        "quality_summary": _build_quality_summary(tracks),
+        "index": {
+            "rebuilt": bool(rebuild),
+            "total_indexed": len(tracks),
+            "cache_hits": cache_hits,
+            "parsed": parsed,
+            "pruned": len(missing_paths),
+        },
+    }
+
+
+@app.get("/api/library", dependencies=[Depends(require_login)])
+def local_library(rebuild: bool = False):
+    return _scan_library(rebuild=rebuild)
+
+
+@app.get("/api/library/gaps", dependencies=[Depends(require_login)])
+def library_quality_gaps(rebuild: bool = False):
+    scanned = _scan_library(rebuild=rebuild)
+    gaps = [track for track in scanned["tracks"] if track.get("below_lossless")]
+    return {
+        "target": "lossless",
+        "read_only": True,
+        "summary": scanned["quality_summary"],
+        "gaps": gaps,
+        "index": scanned["index"],
+    }
 
 
 @app.get("/api/library/artwork", dependencies=[Depends(require_login)])

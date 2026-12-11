@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from web import apple
-from web.service import WebService, check_music_dir
+from web.service import WebService, check_music_dir, is_quiet_hours, validate_webhook_url
 from web.store import Store
 
 
@@ -93,3 +93,123 @@ class PublicationTests(unittest.TestCase):
 
     def test_expired_session_is_labeled(self):
         self.assertIn("Authentication required", WebService._friendly_error(RuntimeError("401")))
+
+
+class AutomationP2Tests(unittest.TestCase):
+    def test_quiet_hours_timezone_window_pauses_job_claims(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        # Overnight window: 23:00 -> 07:00 UTC
+        cfg_utc = {
+            "quiet-hours-enabled": True,
+            "quiet-hours-start": "23:00",
+            "quiet-hours-end": "07:00",
+            "quiet-hours-tz": "UTC",
+        }
+        in_night = datetime(2026, 12, 12, 23, 30, tzinfo=ZoneInfo("UTC")).timestamp()
+        in_morning = datetime(2026, 12, 12, 6, 59, tzinfo=ZoneInfo("UTC")).timestamp()
+        outside = datetime(2026, 12, 13, 7, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        self.assertTrue(is_quiet_hours(cfg_utc, now=in_night))
+        self.assertTrue(is_quiet_hours(cfg_utc, now=in_morning))
+        self.assertFalse(is_quiet_hours(cfg_utc, now=outside))
+
+        # Same-day window in Asia/Bangkok (UTC+7): 09:00 -> 17:00
+        cfg_bkk = {
+            "quiet-hours-enabled": True,
+            "quiet-hours-start": "09:00",
+            "quiet-hours-end": "17:00",
+            "quiet-hours-tz": "Asia/Bangkok",
+        }
+        # 10:00 Bangkok == 03:00 UTC
+        bkk_10am = datetime(2026, 12, 11, 3, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        bkk_6pm = datetime(2026, 12, 11, 11, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+        self.assertTrue(is_quiet_hours(cfg_bkk, now=bkk_10am))
+        self.assertFalse(is_quiet_hours(cfg_bkk, now=bkk_6pm))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            root.mkdir()
+            state = Path(tmp) / "state"
+            state.mkdir()
+            with patch.dict(os.environ, {"APMYX_DATA_DIR": str(state), "APMYX_MUSIC_DIR": str(root), "APMYX_REQUIRE_MOUNT": "0"}):
+                from web.service import save_settings
+
+                save_settings(cfg_utc)
+                claimed = []
+                service = WebService(
+                    Store(state / "state.sqlite3"),
+                    bridge_runner=lambda req: claimed.append(req) or {"artifacts": []},
+                )
+                job_id = service.store.enqueue({"url": "https://music.apple.com/us/song/1/1"})
+                # During quiet hours: job is NOT claimed
+                service._step(now=in_night)
+                self.assertEqual(claimed, [])
+                self.assertEqual(service.store.job_state(job_id), "pending")
+
+                # Outside quiet hours: job IS claimed
+                service._step(now=outside)
+                self.assertEqual(len(claimed), 1)
+
+    def test_overlapping_watch_scan_guard_prevents_concurrent_scans(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "state.sqlite3")
+            watch_id = store.create_watch("https://music.apple.com/us/playlist/mix/pl.1", "catalog", "Mix", 900, {})
+            watch = store.get_watch(watch_id)
+
+            entered = threading.Event()
+            release = threading.Event()
+            calls = []
+
+            def slow_snapshot(_w):
+                calls.append(1)
+                entered.set()
+                release.wait(timeout=2)
+                return {"attributes": {"name": "Mix"}}, []
+
+            service = WebService(store, catalog_snapshot=slow_snapshot)
+            t = threading.Thread(target=service._scan_watch, args=(watch,))
+            t.start()
+            self.assertTrue(entered.wait(timeout=2))
+            # Overlapping scan for the same watch_id must be skipped
+            self.assertFalse(service._scan_watch(watch))
+            release.set()
+            t.join(timeout=2)
+            self.assertEqual(len(calls), 1)
+
+    def test_watch_run_notification_hook_and_ssrf_validation(self):
+        with self.assertRaises(ValueError):
+            validate_webhook_url("file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            validate_webhook_url("http://127.0.0.1:8080/hook")
+        with self.assertRaises(ValueError):
+            validate_webhook_url("http://169.254.169.254/latest/meta-data")
+        with self.assertRaises(ValueError):
+            validate_webhook_url("http://localhost/hook")
+        self.assertEqual(
+            validate_webhook_url("https://hooks.example.com/apmyx"),
+            "https://hooks.example.com/apmyx",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "state.sqlite3")
+            watch_id = store.create_watch("https://music.apple.com/us/playlist/mix/pl.1", "catalog", "Mix", 900, {})
+            store.request_poll(watch_id, backfill=True)
+            watch = store.get_watch(watch_id)
+            notifications = []
+            tracks = [{"id": "101", "name": "Song", "url": "https://music.apple.com/us/song/s/101"}]
+            service = WebService(
+                store,
+                catalog_snapshot=lambda _w: ({"attributes": {"name": "Mix"}}, tracks),
+                notify_hook=notifications.append,
+            )
+            service._scan_watch(watch)
+            self.assertEqual(len(notifications), 1)
+            self.assertEqual(notifications[0]["new_count"], 1)
+            self.assertEqual(notifications[0]["status"], "ok")
+
+            # Subsequent scan with no new tracks or errors should not fire notification
+            service._scan_watch(store.get_watch(watch_id))
+            self.assertEqual(len(notifications), 1)

@@ -20,7 +20,7 @@ RELEASE = {"id": "123", "type": "albums", "name": "Fixture Album", "appleMusicUr
            "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg"}
 
 
-def bridge(request):
+def bridge(request, callback=None):
     if request["operation"] == "status":
         return {"online": True}
     assert request["operation"] == "probe" and request["url"] == PLAYLIST
@@ -47,20 +47,31 @@ def download(request):
                     web.service._progress.pop(job["id"], None)
             return {"artifacts": []}
         assert request["track_ids"] == ["200"] and request["quality"] == "AAC"
-    path = music_dir() / f"{request['track_ids'][0]}.m4a"
+    track_id = (request.get("track_ids") or [request["url"].rstrip("/").split("/")[-1]])[0]
+    path = music_dir() / f"{track_id}.m4a"
     path.write_bytes(b"fixture publication")
     return {"artifacts": [{"path": str(path)}]}
 
 
-def search(term, storefront, types=None):
+def search(term, storefront, types=None, offset=0):
     if types == "songs":
         assert term == "Batch song Fixture artist Fixture album"
         return {"songs": [{"id": "1000", "name": "Batch song", "artist": "Fixture artist",
                            "albumName": "Fixture album"}]}
+    if term == "SlowQuery":
+        time.sleep(0.35)
+        return {}
     assert term == "Fixture" and storefront == "gb"
-    return {"artists": [ARTIST], "songs": [{"id": "999", "type": "songs", "name": "Fixture song",
-                                           "previewUrl": "https://preview.fixture.invalid/audio.wav"}],
-            "music_videos": [{"id": "789", "type": "music-videos", "name": "Fixture video"}]}
+    if offset:
+        return {}
+    return {
+        "artists": [ARTIST],
+        "playlists": [{"id": "pl.fixture", "type": "playlists", "name": "Fixture Playlist",
+                       "appleMusicUrl": PLAYLIST}],
+        "songs": [{"id": "999", "type": "songs", "name": "Fixture song",
+                   "previewUrl": "https://preview.fixture.invalid/audio.wav"}],
+        "music_videos": [{"id": "789", "type": "music-videos", "name": "Fixture video"}],
+    }
 
 
 def catalog(path, storefront):
@@ -71,6 +82,7 @@ def catalog(path, storefront):
 
 
 web.apple.search = search
+web.apple.suggestions = lambda storefront="us", limit=10: {"songs": [SONG], "albums": [RELEASE], "playlists": []}
 web.apple._catalog_get = catalog
 web.apple.artist_discography = lambda artist_id, storefront: [RELEASE]
 web.run_request = bridge
@@ -94,7 +106,10 @@ def fixture_http(url, **kwargs):
                            json=lambda: {"data": [{"attributes": {"ttml": ttml}}]})
 
 
-web.requests = SimpleNamespace(get=fixture_http)
+web.requests = SimpleNamespace(
+    get=fixture_http,
+    RequestException=web.requests.RequestException,
+)
 
 if __name__ == "__main__":
     from mutagen.mp4 import MP4, MP4Cover

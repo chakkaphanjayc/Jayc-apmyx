@@ -1,6 +1,6 @@
 # apmyx
 
-> **Note:** This repository is a clone and reupload based on [rwnk-12/apmyx-gui](https://github.com/rwnk-12/apmyx-gui), extended with a self-hosted web version (`web/`), Docker/Kiri Compose support, and Proxmox LXC deployment.
+> **Note:** This repository is a clone and reupload based on [rwnk-12/apmyx-gui](https://github.com/rwnk-12/apmyx-gui), extended with a self-hosted web version (`web/`) and Docker/Kiri Compose support.
 
 A GUI-based Apple Music downloader for Atmos, Lossless, and AAC formats (needs to be built from source for MacOS, Linux).
 
@@ -42,15 +42,16 @@ Easily download playlists, songs, albums, and artist discographies up to Lossles
 
 ## Web Version (Self-Hosted)
 
-apmyx also includes a self-hosted **Web UI** (`web/`) designed for Docker, Kiri, or Proxmox LXC servers.
+apmyx also includes a self-hosted **Web UI** (`web/`) designed for Docker or Kiri Compose servers.
 
 ### Web Features
 
-- **Discover & Quality Inspection** — search Apple Music (Songs, Albums, Artists, Playlists), inspect available qualities (ALAC, Dolby Atmos, AAC, Music Videos) in real time, and download directly to `/music` or to your browser.
-- **Watchlists** — automatically poll public Apple Music playlists on a schedule, with **Check now**, **Backfill**, **Pause/Resume**, and **Remove**.
-- **Live Queue & Error Handling** — background download queue with progress bars, configurable retry attempts & retry interval, and a separate **Error & Skipped Songs** section with manual retry.
-- **Local Library** — browse downloaded tracks with Easy Play, live search, pagination, artwork, lyrics sync, and direct file downloads.
-- **Settings & Folder Management** — built-in Apple Sign-In (with 2FA) for Wrapper Lite, folder grouping presets, template variable reference, and top-level `/music` folder management.
+- **Discover, Batch Paste & Quality Inspection** — search Apple Music (Songs, Albums, Artists, Playlists), paste multiple Apple Music URLs in one batch, inspect available qualities (ALAC, Dolby Atmos, AAC, Music Videos) in real time, and download to `/music` or your browser.
+- **Named Quality & Output Profiles** — save reusable quality and folder/filename template presets and apply them per download or watchlist.
+- **Watchlists & Quiet Hours** — automatically poll public Apple Music playlists on a schedule with timezone-aware quiet hours, **Check now**, **Dry-run Backfill** / **Backfill**, per-watch **Run History**, **Pause/Resume**, and **Remove**.
+- **Live Queue & Batch Actions** — background download queue with progress bars, live retry countdowns, configurable retry attempts & intervals, batch retry/cancel actions, and a separate **Error & Skipped Songs** section.
+- **Local Library & Quality Gaps** — browse downloaded tracks via a rebuildable SQLite library index (`state.sqlite3`) with Easy Play, live search, pagination, artwork, lyrics sync, direct file downloads, and read-only quality-gap reporting (`/api/library/gaps`).
+- **Settings & Template Validation** — built-in Apple Sign-In (with 2FA) for Wrapper Lite, folder grouping presets, live template preview & validation, and top-level `/music` folder management.
 
 ### Quick Start (Docker / Kiri Compose)
 
@@ -63,7 +64,18 @@ docker compose up -d --build
 
 Open `http://127.0.0.1:8080` (default credentials: `admin` / `admin`), then sign in to Wrapper Lite under **Settings → Wrapper**.
 
-For full production setup, environment variables, reverse proxy configuration, and Proxmox LXC instructions, see **[DEPLOY.md](DEPLOY.md)**.
+To expose the Web UI on your LAN or store downloads on a custom mountpoint, create a `.env` file next to `compose.yaml`:
+
+```env
+APMYX_WEB_USER=admin
+APMYX_WEB_PASSWORD=replace-with-a-long-random-secret
+APMYX_BIND_HOST=0.0.0.0
+APMYX_HOST_MUSIC_DIR=/mnt/music
+```
+
+The container uses `restart: unless-stopped` so it auto-starts on reboot (ensure `systemctl enable --now docker` is enabled on the host).
+
+For full production setup, environment variables, reverse proxy configuration, and backup/troubleshooting instructions, see **[DEPLOY.md](DEPLOY.md)**.
 
 ## Requirements
 

@@ -105,8 +105,8 @@ class WatchStoreTests(unittest.TestCase):
         claimed = recovered.claim_job()
         recovered.finish_job(claimed["id"], False, "Temporary outage", retryable=True, now=1000)
         self.assertEqual(recovered.job_state(claimed["id"]), "pending")
-        self.assertIsNone(recovered.claim_job(now=1029))
-        self.assertIsNotNone(recovered.claim_job(now=1030))
+        self.assertIsNone(recovered.claim_job(now=1059))
+        self.assertIsNotNone(recovered.claim_job(now=1060))
 
     def test_cancelled_work_cannot_be_marked_delivered_afterward(self):
         self.store.observe_snapshot(self.watch, [])
@@ -126,6 +126,180 @@ class WatchStoreTests(unittest.TestCase):
         )
         self.assertEqual(result["queued"], 0)
         self.assertEqual(self.store.pending_count(), 0)
+
+    def test_batch_retry_jobs_only_retries_terminal_non_complete_states(self):
+        failed_id = self.store.enqueue({"url": "https://music.apple.com/us/song/a/1"})
+        cancelled_id = self.store.enqueue({"url": "https://music.apple.com/us/song/b/2"})
+        complete_id = self.store.enqueue({"url": "https://music.apple.com/us/song/c/3"})
+        pending_id = self.store.enqueue({"url": "https://music.apple.com/us/song/d/4"})
+
+        self.store.finish_job(failed_id, False, "boom", retryable=False)
+        self.store.cancel_job(cancelled_id)
+        self.store.finish_job(complete_id, True)
+
+        retried = self.store.retry_jobs([failed_id, cancelled_id, complete_id, pending_id, "missing"])
+        self.assertEqual(retried, [failed_id, cancelled_id])
+        self.assertEqual(self.store.job_state(failed_id), "pending")
+        self.assertEqual(self.store.job_state(cancelled_id), "pending")
+        self.assertEqual(self.store.job_state(complete_id), "complete")
+        self.assertEqual(self.store.job_state(pending_id), "pending")
+
+    def test_transactional_v1_to_v2_migration_preserves_jobs_watches_and_delivery_markers(self):
+        import sqlite3
+
+        legacy_path = Path(self.tmp.name) / "legacy_v1.sqlite3"
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.executescript(
+                """
+                PRAGMA user_version = 0;
+                CREATE TABLE watches (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'catalog',
+                    name TEXT NOT NULL DEFAULT '',
+                    interval_seconds INTEGER NOT NULL DEFAULT 900,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    baseline_done INTEGER NOT NULL DEFAULT 0,
+                    backfill_next INTEGER NOT NULL DEFAULT 0,
+                    next_poll REAL NOT NULL DEFAULT 0,
+                    last_checked REAL,
+                    last_error TEXT,
+                    settings_json TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE TABLE watch_tracks (
+                    watch_id TEXT NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+                    track_id TEXT NOT NULL,
+                    track_json TEXT NOT NULL,
+                    first_seen REAL NOT NULL,
+                    delivered REAL,
+                    PRIMARY KEY (watch_id, track_id)
+                );
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    track_id TEXT,
+                    watch_id TEXT REFERENCES watches(id) ON DELETE SET NULL,
+                    request_json TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    available_at REAL NOT NULL,
+                    error TEXT,
+                    created REAL NOT NULL,
+                    updated REAL NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """INSERT INTO watches
+                   (id,url,kind,name,interval_seconds,enabled,baseline_done,backfill_next,next_poll,last_checked,last_error,settings_json,created)
+                   VALUES ('w1','https://music.apple.com/us/playlist/mix/pl.1','catalog','Legacy Mix',900,1,1,0,2000.0,1100.0,NULL,'{"watch-quality":"ALAC"}',1000.0)"""
+            )
+            conn.execute(
+                """INSERT INTO watch_tracks (watch_id,track_id,track_json,first_seen,delivered)
+                   VALUES ('w1','101','{"id":"101"}',1000.0,1050.0)"""
+            )
+            conn.execute(
+                """INSERT INTO jobs (id,track_id,watch_id,request_json,dedupe_key,state,attempts,available_at,error,created,updated)
+                   VALUES ('job-pending','101','w1','{"url":"https://music.apple.com/us/song/101"}','dedupe-101','pending',2,12345.0,'Temporary',1000.0,1100.0)"""
+            )
+            conn.execute(
+                """INSERT INTO jobs (id,track_id,watch_id,request_json,dedupe_key,state,attempts,available_at,error,created,updated)
+                   VALUES ('job-running','202','w1','{"url":"https://music.apple.com/us/song/202"}','dedupe-202','running',1,1000.0,NULL,1000.0,1100.0)"""
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        migrated = Store(legacy_path)
+        with migrated.connect() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            tables = {
+                row["name"]
+                for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            delivered = db.execute(
+                "SELECT delivered FROM watch_tracks WHERE watch_id='w1' AND track_id='101'"
+            ).fetchone()["delivered"]
+
+        self.assertEqual(version, 2)
+        self.assertIn("profiles", tables)
+        self.assertIn("watch_runs", tables)
+        self.assertEqual(delivered, 1050.0)
+
+        watch = migrated.get_watch("w1")
+        self.assertIsNotNone(watch)
+        self.assertTrue(watch["baseline_done"])
+        self.assertEqual(watch["name"], "Legacy Mix")
+
+        pending = migrated.get_job("job-pending")
+        self.assertEqual(pending["state"], "pending")
+        self.assertEqual(pending["attempts"], 2)
+        self.assertEqual(pending["available_at"], 12345.0)
+        self.assertEqual(pending["dedupe_key"], "dedupe-101")
+
+        running = migrated.get_job("job-running")
+        self.assertEqual(running["state"], "pending")
+        self.assertEqual(running["attempts"], 0)
+
+        # Repeatable initialization must be idempotent.
+        migrated_again = Store(legacy_path)
+        self.assertEqual(migrated_again.get_job("job-pending")["attempts"], 2)
+
+    def test_profile_dedupe_key_allows_different_profiles_for_same_track(self):
+        p_aac = self.store.create_profile("AAC Profile", {"quality": "AAC", "watch-quality": "AAC"})
+        p_alac = self.store.create_profile("ALAC Profile", {"quality": "ALAC", "watch-quality": "ALAC"})
+
+        w_aac = self.store.create_watch(
+            "https://music.apple.com/us/playlist/aac/pl.aac",
+            "catalog",
+            "AAC Watch",
+            900,
+            {**settings("AAC"), "profile-id": p_aac["id"], "profile-name": p_aac["name"]},
+            profile_id=p_aac["id"],
+        )
+        w_alac = self.store.create_watch(
+            "https://music.apple.com/us/playlist/alac/pl.alac",
+            "catalog",
+            "ALAC Watch",
+            900,
+            {**settings("ALAC"), "profile-id": p_alac["id"], "profile-name": p_alac["name"]},
+            profile_id=p_alac["id"],
+        )
+        self.store.request_poll(w_aac, backfill=True)
+        self.store.request_poll(w_alac, backfill=True)
+        res_aac = self.store.observe_snapshot(self.store.get_watch(w_aac), [TRACK_A])
+        res_alac = self.store.observe_snapshot(self.store.get_watch(w_alac), [TRACK_A])
+        self.assertEqual(res_aac["queued"], 1)
+        self.assertEqual(res_alac["queued"], 1)
+
+    def test_watch_runs_and_dry_run_backfill_do_not_mutate_state(self):
+        self.store.observe_snapshot(self.watch, [TRACK_A], now=1000.0, started_at=999.0)
+        runs = self.store.list_watch_runs(self.watch_id)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["status"], "ok")
+        self.assertEqual(runs[0]["new_count"], 0)
+
+        # Dry-run backfill when TRACK_A has no job yet -> would_queue
+        preview = self.store.preview_backfill(self.store.get_watch(self.watch_id), [TRACK_A, TRACK_B])
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual([t["id"] for t in preview["would_queue"]], ["101", "202"])
+        self.assertEqual(preview["already_seen"], [])
+        self.assertEqual(self.store.pending_count(), 0)
+        self.assertEqual(len(self.store.list_watch_runs(self.watch_id)), 1)
+
+        # Queue TRACK_B via normal snapshot, then dry-run backfill shows TRACK_B in already_seen
+        self.store.observe_snapshot(self.store.get_watch(self.watch_id), [TRACK_A, TRACK_B], now=1100.0)
+        preview2 = self.store.preview_backfill(self.store.get_watch(self.watch_id), [TRACK_A, TRACK_B])
+        self.assertEqual([t["id"] for t in preview2["would_queue"]], ["101"])
+        self.assertEqual([t["id"] for t in preview2["already_seen"]], ["202"])
+
+        self.store.fail_watch_scan(self.watch_id, "Network timeout", now=1200.0, started_at=1199.0)
+        runs = self.store.list_watch_runs(self.watch_id)
+        self.assertEqual(runs[0]["status"], "error")
+        self.assertEqual(runs[0]["error_count"], 1)
+        self.assertIn("Network timeout", runs[0]["error_message"])
 
 
 if __name__ == "__main__":

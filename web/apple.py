@@ -60,6 +60,28 @@ def search(term, storefront="us", types="songs,albums,artists,music-videos,playl
     return result
 
 
+def suggestions(storefront="us", limit=10):
+    from src.core.parsers.catalog import parse_api_item
+
+    data = _catalog_get(
+        "charts",
+        storefront,
+        {"types": "songs,albums,playlists", "limit": max(1, min(25, int(limit or 10)))},
+    )
+    results = {}
+    for kind, buckets in (data.get("results") or {}).items():
+        items = []
+        seen = set()
+        for bucket in buckets or []:
+            for raw in bucket.get("data", []):
+                parsed = parse_api_item(raw)
+                if parsed and parsed.get("id") not in seen:
+                    seen.add(parsed.get("id"))
+                    items.append(parsed)
+        results[kind.replace("-", "_")] = items
+    return results
+
+
 def artist_discography(artist_id, storefront="us"):
     data = _catalog_get(
         f"artists/{artist_id}",
@@ -134,10 +156,25 @@ def _page_tracks(page):
 
 def _snapshot_public(url, storefront="us"):
     parts = validate_music_url(url)
+    album_match = re.search(r"/album/(?:[^/]+/)?(\d+)", parts.path)
+    if album_match:
+        album_id = album_match.group(1)
+        data = _catalog_get(f"albums/{album_id}", storefront, {"include": "tracks"})
+        albums = data.get("data")
+        if not isinstance(albums, list) or not albums:
+            raise ValueError("Apple Music did not return the requested album.")
+        album = albums[0]
+        relation = (album.get("relationships") or {}).get("tracks") or {}
+        tracks = list(_page_tracks(relation))
+        return album, [
+            _track(item, storefront)
+            for item in tracks
+            if item.get("type") in {"songs", "music-videos"}
+        ]
     match = re.search(r"/playlist/[^/]+/(pl\.[^/?]+)|/playlist/([^/?]+)", parts.path)
     playlist_id = (match.group(1) or match.group(2)) if match else None
     if not playlist_id:
-        raise ValueError("The link must point to an Apple Music playlist.")
+        raise ValueError("The link must point to an Apple Music playlist or album.")
     data = _catalog_get(
         f"playlists/{playlist_id}", storefront, {"include": "tracks", "limit[tracks]": 100}
     )

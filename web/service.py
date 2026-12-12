@@ -103,6 +103,9 @@ def default_settings():
             "quiet-hours-end": "07:00",
             "quiet-hours-tz": "UTC",
             "notify-webhook-url": "",
+            "prevent-duplicate-songs": True,
+            "refuse-instrumental": True,
+            "refuse-tv-version": True,
         },
     )
     return settings

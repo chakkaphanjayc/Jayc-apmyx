@@ -70,6 +70,14 @@
     .lib-row{display:grid;grid-template-columns:56px minmax(0,1fr) auto;gap:14px;align-items:center;border-bottom:1px solid var(--line);padding:12px 0;min-width:0}
     .lib-row:last-child{border:0}
     .lib-art{width:56px;height:56px;object-fit:cover;border-radius:8px;background:#282e2d}
+    .bulk-bar{position:sticky;top:68px;z-index:10;background:var(--panel);border:1px solid var(--accent);border-radius:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;box-shadow:0 8px 24px #0006}
+    .card-select-row{display:flex;align-items:flex-start;gap:10px;min-width:0}
+    .card-select-check{width:16px;height:16px;margin-top:3px;accent-color:var(--accent);cursor:pointer;flex:0 0 auto}
+    .card.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+    .dup-group{border:1px solid var(--line);border-radius:11px;padding:12px 14px;margin:10px 0;background:var(--panel-2)}
+    .dup-group-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:8px;border-bottom:1px solid var(--line);margin-bottom:4px;flex-wrap:wrap}
+    .dup-item{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
+    .dup-item:last-child{border:0}
     .toast{position:fixed;right:22px;bottom:22px;z-index:20;background:#1e2423;border:1px solid var(--accent);color:#f3f5f2;padding:12px 16px;border-radius:12px;box-shadow:0 10px 30px #0008;display:flex;align-items:center;gap:12px;max-width:min(420px,calc(100vw - 32px))}
     .icon-btn{display:inline-flex;align-items:center;gap:5px}
     .token-bar{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
@@ -142,6 +150,17 @@
           <div id="batch-paste-result" class="hidden stack" style="gap:8px"></div>
         </div>
       </details>
+    </div>
+    <div id="discover-bulk-bar" class="bulk-bar hidden" style="margin-top:14px" role="region" aria-label="Bulk selection actions">
+      <div class="row wrap">
+        <span id="bulk-selection-count" class="pill ok">0 selected</span>
+        <button id="bulk-select-all" type="button" class="button-small">Select all</button>
+        <button id="bulk-clear-sel" type="button" class="button-small">Clear</button>
+      </div>
+      <div class="row wrap">
+        <button id="bulk-download-btn" type="button" class="primary button-small" disabled>⬇ Download Selected</button>
+        <button id="bulk-watchlist-btn" type="button" class="button-small" disabled>+ Add Selected to Watchlist</button>
+      </div>
     </div>
     <div id="discover-grid" class="discover-grid" style="margin-top:20px">
       <div class="stack" style="gap:16px">
@@ -241,8 +260,24 @@
   <section id="library" class="page">
     <h1>Local library</h1>
     <p class="subtle">Browse, play, download, and sync lyrics for tracks in your mounted <code>/music</code> folder.</p>
-    <div class="row wrap"><button id="scan-library" class="primary">Scan library</button><input id="library-search" class="grow" placeholder="Filter by title, artist, or album…" aria-label="Search local library"><label>Lyrics format <select id="library-lyrics-format" aria-label="Lyrics format"><option value="lrc">LRC</option><option value="ttml">TTML</option><option value="text">Text</option></select></label><button id="select-library-lyrics" disabled>Select eligible tracks</button><button id="batch-lyrics" disabled>Sync selected lyrics</button><span id="library-count" class="subtle"></span><span id="batch-lyrics-status" aria-live="polite"></span></div>
+    <div class="row wrap"><button id="scan-library" class="primary">Scan library</button><button id="find-duplicates-btn" type="button">Find Duplicates</button><input id="library-search" class="grow" placeholder="Filter by title, artist, or album…" aria-label="Search local library"><label>Lyrics format <select id="library-lyrics-format" aria-label="Lyrics format"><option value="lrc">LRC</option><option value="ttml">TTML</option><option value="text">Text</option></select></label><button id="select-library-lyrics" disabled>Select eligible tracks</button><button id="batch-lyrics" disabled>Sync selected lyrics</button><span id="library-count" class="subtle"></span><span id="batch-lyrics-status" aria-live="polite"></span></div>
     <div id="library-scan-status" class="notice error hidden" role="alert" style="margin-top:12px"></div>
+    <div id="library-duplicates-panel" class="panel hidden" style="margin-top:14px" aria-label="Local library duplicates">
+      <div class="row spread wrap" style="margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">Duplicate Finder</h2>
+          <div id="dup-summary-banner" class="subtle" style="margin-top:4px"></div>
+        </div>
+        <div class="row wrap">
+          <button id="dup-select-recommended" type="button" class="button-small">Select recommended</button>
+          <button id="dup-clear-sel" type="button" class="button-small">Clear selection</button>
+          <button id="dup-clean-btn" type="button" class="primary button-small" disabled>Clean Selected</button>
+          <button id="dup-close-btn" type="button" class="button-small" aria-label="Close duplicates panel">✕</button>
+        </div>
+      </div>
+      <div id="dup-all-checked-warn" class="notice warn hidden" role="alert" style="margin-bottom:10px">Warning: All copies in at least one group are selected for removal. Uncheck at least one copy to avoid losing that song completely.</div>
+      <div id="dup-groups-list"></div>
+    </div>
     <div id="library-player-bar" class="panel hidden">
       <div class="row spread wrap"><div id="library-now-playing" class="title">Now playing</div><button id="library-player-close" type="button" class="button-small">Close</button></div>
       <audio id="library-audio" controls style="width:100%;margin-top:8px"></audio>
@@ -318,6 +353,14 @@
         <div id="output-settings"></div>
       </details>
       <div id="advanced-settings"></div>
+      <details id="track-filtering-settings" open>
+        <summary>Track Filtering &amp; Deduplication</summary>
+        <div class="checkbox-grid" style="margin-top:0">
+          <label class="check-label"><input id="prevent-duplicate-songs" type="checkbox">Prevent duplicate songs (skip already downloaded or queued tracks)</label>
+          <label class="check-label"><input id="refuse-instrumental" type="checkbox">Refuse instrumental / off-vocal / karaoke versions</label>
+          <label class="check-label"><input id="refuse-tv-version" type="checkbox">Refuse TV Size / TV Version / Anime Size versions</label>
+        </div>
+      </details>
       <details id="automation-quiet-hours">
         <summary>Automation &amp; Quiet Hours</summary>
         <div class="checkbox-grid" style="margin-top:0;margin-bottom:12px">
@@ -620,6 +663,160 @@ async function watchFromDiscover(item, button){
     showToast(`Watchlist failed: ${extractErrorMessage(e)}`);
   }
 }
+function classifyTrackTitleJS(title){
+  const norm=String(title||"").normalize("NFKC");
+  const instTokens="instrumental|inst\\.?|off[\\s\\-_]?vocal|karaoke|minus[\\s\\-_]?one|backing\\s+track|no\\s+vocals?|インスト(?:ゥルメンタル)?|オフ[\\s・]?ボーカル|カラオケ|歌なし|伴奏|純音樂|纯音乐|無人聲|无人声|반주";
+  const tvTokens="tv[\\s\\-_]?size|tv[\\s\\-_]?version|tv[\\s\\-_]?ver\\.?|tv[\\s\\-_]?edit|tv[\\s\\-_]?mix|anime[\\s\\-_]?size|anime[\\s\\-_]?ver\\.?|anime[\\s\\-_]?version|anime[\\s\\-_]?edit|tv(?:アニメ)?サイズ|アニメサイズ|テレビサイズ";
+  const open="[\\(\\[\\{（【「『]",close="[\\)\\]\\}）】」』]";
+  const instBr=new RegExp(`${open}[^()\\[\\]（）【】「」]*?(?<![a-z0-9])(?:${instTokens})(?![a-z0-9])[^()\\[\\]（）【】「」]*?${close}`,"i");
+  const instSuf=new RegExp(`(?:\\s*[-–—~:/／|｜]\\s*|\\s+)(?:${instTokens})(?:\\s+(?:ver\\.?|version|mix|edit))?\\s*$`,"i");
+  const tvBr=new RegExp(`${open}[^()\\[\\]（）【】「」]*?(?<![a-z0-9])(?:${tvTokens})(?![a-z0-9])[^()\\[\\]（）【】「」]*?${close}`,"i");
+  const tvSuf=new RegExp(`(?:\\s*[-–—~:/／|｜]\\s*|\\s+)(?:${tvTokens})(?:\\s+(?:ver\\.?|version|mix|edit))?\\s*$`,"i");
+  const isInstrumental=Boolean(norm&&(instBr.test(norm)||instSuf.test(norm)));
+  const isTvVersion=Boolean(norm&&(tvBr.test(norm)||tvSuf.test(norm)));
+  return {is_instrumental:isInstrumental,is_tv_version:isTvVersion};
+}
+function bulkItemKey(item){
+  if(!item)return "";
+  const url=normalizeCatalogUrl(item.appleMusicUrl||item.url||"");
+  if(url)return url;
+  return `${item.type||"item"}:${item.id||""}`;
+}
+function isWatchableBulkItem(item){
+  const t=String(item?.type||"").toLowerCase();
+  const u=String(item?.appleMusicUrl||item?.url||"");
+  return t==="albums"||t==="playlists"||u.includes("/album/")||u.includes("/playlist/");
+}
+const bulkSelectedItems=new Map();
+let bulkOrderedEntries=[];
+let lastBulkIndex=null;
+function syncBulkCardVisuals(){
+  for(const entry of bulkOrderedEntries){
+    const key=bulkItemKey(entry.item);
+    const checked=bulkSelectedItems.has(key);
+    if(entry.checkbox)entry.checkbox.checked=checked;
+    if(entry.card)entry.card.classList.toggle("selected",checked);
+  }
+}
+function updateBulkActionBar(){
+  const bar=$("discover-bulk-bar");
+  if(!bar)return;
+  const totalVisible=bulkOrderedEntries.length;
+  bar.classList.toggle("hidden",totalVisible===0&&bulkSelectedItems.size===0);
+  const count=bulkSelectedItems.size;
+  const watchableCount=[...bulkSelectedItems.values()].filter(isWatchableBulkItem).length;
+  $("bulk-selection-count").textContent=`${count} selected`;
+  $("bulk-download-btn").disabled=count===0;
+  $("bulk-watchlist-btn").disabled=watchableCount===0;
+  $("bulk-watchlist-btn").textContent=watchableCount>0?`+ Add Selected to Watchlist (${watchableCount})`:"+ Add Selected to Watchlist";
+}
+function toggleBulkSelection(index,checked,shiftKey=false){
+  const entry=bulkOrderedEntries[index];
+  if(!entry)return;
+  if(shiftKey&&lastBulkIndex!==null&&lastBulkIndex>=0&&lastBulkIndex<bulkOrderedEntries.length){
+    const start=Math.min(lastBulkIndex,index),end=Math.max(lastBulkIndex,index);
+    for(let i=start;i<=end;i++){
+      const target=bulkOrderedEntries[i];
+      const key=bulkItemKey(target.item);
+      if(!key)continue;
+      if(checked)bulkSelectedItems.set(key,target.item);
+      else bulkSelectedItems.delete(key);
+    }
+  }else{
+    const key=bulkItemKey(entry.item);
+    if(key){
+      if(checked)bulkSelectedItems.set(key,entry.item);
+      else bulkSelectedItems.delete(key);
+    }
+  }
+  lastBulkIndex=index;
+  syncBulkCardVisuals();
+  updateBulkActionBar();
+}
+function attachBulkCheckbox(card,head,item){
+  if(!item?.appleMusicUrl)return;
+  const idx=bulkOrderedEntries.length;
+  const check=el("input");check.type="checkbox";check.className="card-select-check";
+  check.setAttribute("aria-label",`Select ${item.name||"item"}`);
+  const key=bulkItemKey(item);
+  check.checked=bulkSelectedItems.has(key);
+  card.classList.toggle("selected",check.checked);
+  check.onclick=(ev)=>{toggleBulkSelection(idx,check.checked,ev.shiftKey);};
+  const wrap=el("div",undefined,"card-select-row");
+  head.prepend(check);
+  bulkOrderedEntries.push({item,card,checkbox:check});
+}
+$("bulk-select-all").onclick=()=>{
+  for(const entry of bulkOrderedEntries){
+    const key=bulkItemKey(entry.item);
+    if(key)bulkSelectedItems.set(key,entry.item);
+  }
+  syncBulkCardVisuals();updateBulkActionBar();
+};
+$("bulk-clear-sel").onclick=()=>{
+  bulkSelectedItems.clear();lastBulkIndex=null;
+  syncBulkCardVisuals();updateBulkActionBar();
+};
+$("bulk-download-btn").onclick=async()=>{
+  const items=[...bulkSelectedItems.values()];
+  if(!items.length)return;
+  const btn=$("bulk-download-btn");
+  const prev=btn.textContent;btn.disabled=true;btn.textContent="Queueing…";
+  try{
+    const res=await api("/api/downloads/batch",{
+      method:"POST",
+      body:JSON.stringify({
+        items:items.map(it=>({url:it.appleMusicUrl,title:it.name||null,artist:it.artist||null,artwork_url:it.artworkUrl||null,type:it.type||null})),
+        quality:$("quality").value||"ALAC",
+        profile_id:$("profile-select").value||null,
+        storefront:$("storefront").value||"us",
+      }),
+    });
+    const q=(res.queued||[]).length,dups=(res.skipped_duplicates||[]).length,filt=(res.skipped_filtered||[]).length,inv=(res.invalid||[]).length;
+    const parts=[`${q} queued`];
+    if(dups)parts.push(`${dups} duplicate skipped`);
+    if(filt)parts.push(`${filt} filtered`);
+    if(inv)parts.push(`${inv} invalid`);
+    showToast(`Bulk download: ${parts.join(", ")}.`,q>0);
+    bulkSelectedItems.clear();lastBulkIndex=null;
+    syncBulkCardVisuals();updateBulkActionBar();
+    refreshJobs();refreshCatalogStatus();
+  }catch(e){
+    showToast(`Bulk download failed: ${extractErrorMessage(e)}`);
+  }finally{
+    btn.textContent=prev;updateBulkActionBar();
+  }
+};
+$("bulk-watchlist-btn").onclick=async()=>{
+  const items=[...bulkSelectedItems.values()];
+  if(!items.length)return;
+  const btn=$("bulk-watchlist-btn");
+  const prev=btn.textContent;btn.disabled=true;btn.textContent="Adding…";
+  try{
+    const res=await api("/api/watches/batch",{
+      method:"POST",
+      body:JSON.stringify({
+        items:items.map(it=>({url:it.appleMusicUrl,name:it.name||"Watchlist",kind:"catalog"})),
+        interval_seconds:900,
+        quality:$("quality").value||"ALAC",
+        profile_id:$("profile-select").value||null,
+      }),
+    });
+    const c=(res.created||[]).length,ex=(res.skipped_existing||[]).length,nw=(res.skipped_non_watchable||[]).length,inv=(res.invalid||[]).length;
+    const parts=[`${c} watchlisted`];
+    if(ex)parts.push(`${ex} already watchlisted`);
+    if(nw)parts.push(`${nw} non-watchable skipped`);
+    if(inv)parts.push(`${inv} invalid`);
+    showToast(`Bulk watchlist: ${parts.join(", ")}.`);
+    bulkSelectedItems.clear();lastBulkIndex=null;
+    syncBulkCardVisuals();updateBulkActionBar();
+    refreshWatches();refreshCatalogStatus();
+  }catch(e){
+    showToast(`Bulk watchlist failed: ${extractErrorMessage(e)}`);
+  }finally{
+    btn.textContent=prev;updateBulkActionBar();
+  }
+};
 async function loadSuggestions(){
   const list=$("suggestions-list");
   if(!list)return;
@@ -630,16 +827,23 @@ async function loadSuggestions(){
     const entries=[["playlists","Suggested Playlists"],["albums","Top Albums"],["songs","Top Songs"]].filter(([k])=>groups[k]?.length);
     if(!entries.length){list.replaceChildren(el("div","No Apple Music suggestions available right now.","subtle"));return;}
     const frag=document.createDocumentFragment();
+    bulkOrderedEntries=bulkOrderedEntries.filter(e=>e.section!=="suggestions");
     for(const [k,heading] of entries){
       frag.append(el("h3",heading));
       const grid=el("div",undefined,"cards");
       for(const item of groups[k].slice(0,6)){
+        const normalizedItem={...item,type:item.type||k};
         const card=el("article",undefined,"card"),head=el("div",undefined,"cardhead");
-        card.dataset.statusItem=JSON.stringify({id:item.id,type:item.type||k,appleMusicUrl:item.appleMusicUrl});
+        card.dataset.statusItem=JSON.stringify({id:item.id,type:normalizedItem.type,appleMusicUrl:item.appleMusicUrl});
         if(item.artworkUrl){const img=el("img",undefined,"art");img.src=item.artworkUrl;img.alt="";head.append(img);}
         const text=el("div");text.style.minWidth="0";text.dataset.statusHost="1";text.append(el("div",item.name||"Untitled","title"),el("div",[item.artist,item.albumName].filter(Boolean).join(" · "),"meta"));
-        appendStatusBadges(text,{...item,type:item.type||k});
-        head.append(text);card.append(head);
+        appendStatusBadges(text,normalizedItem);
+        head.append(text);
+        if(item.appleMusicUrl){
+          attachBulkCheckbox(card,head,normalizedItem);
+          bulkOrderedEntries[bulkOrderedEntries.length-1].section="suggestions";
+        }
+        card.append(head);
         const actions=el("div",undefined,"actions");
         if(item.appleMusicUrl){
           const dl=el("button","⬇ Download","button-small icon-btn");dl.onclick=()=>quickDownload(item.appleMusicUrl,dl,item);actions.append(dl);
@@ -656,6 +860,7 @@ async function loadSuggestions(){
       frag.append(grid);
     }
     list.replaceChildren(frag);
+    updateBulkActionBar();
   }catch(e){
     list.replaceChildren(el("div",`Could not load suggestions: ${e.message}`,"subtle"));
   }
@@ -671,6 +876,7 @@ function renderSearchError(message, onRetry){
 }
 function renderCards(groups, canLoadMore=false){
   searchGroups=groups;
+  bulkOrderedEntries=bulkOrderedEntries.filter(e=>e.section!=="search");
   const root=$("search-results");root.replaceChildren();
   const order=["songs","albums","playlists","artists","music_videos"];
   const entries=[...order.filter(k=>groups[k]?.length).map(k=>[k,groups[k]]),...Object.entries(groups).filter(([k,v])=>!order.includes(k)&&v?.length)];
@@ -696,7 +902,12 @@ function renderCards(groups, canLoadMore=false){
       if(item.artworkUrl){const image=el("img",undefined,"art");image.src=item.artworkUrl;image.alt="";head.append(image);}
       const text=el("div");text.style.minWidth="0";text.dataset.statusHost="1";text.append(el("div",item.name||"Untitled","title"),el("div",[item.artist,item.albumName].filter(Boolean).join(" · "),"meta"));
       if(["songs","albums","playlists","music-videos"].includes(item.type))appendStatusBadges(text,item);
-      head.append(text);card.append(head);
+      head.append(text);
+      if(item.appleMusicUrl&&["songs","albums","playlists","music-videos"].includes(item.type)){
+        attachBulkCheckbox(card,head,item);
+        bulkOrderedEntries[bulkOrderedEntries.length-1].section="search";
+      }
+      card.append(head);
       if(item.previewUrl&&item.type!=="music-videos"){const audio=el("audio");audio.controls=true;audio.controlsList="nodownload";audio.preload="none";audio.src=item.previewUrl;audio.setAttribute("aria-label",`Preview ${item.name}`);card.append(audio);}
       const actions=el("div",undefined,"actions");
       if(item.appleMusicUrl&&["songs","albums","playlists","music-videos"].includes(item.type)){
@@ -757,6 +968,7 @@ function renderCards(groups, canLoadMore=false){
     moreWrap.append(moreBtn,moreErr);
     root.append(moreWrap);
   }
+  updateBulkActionBar();
 }
 async function previewVideo(item,storefront=($("storefront").value||"us").toLowerCase(),trigger=document.activeElement){
   lastVideoTrigger=trigger;
@@ -899,15 +1111,55 @@ async function probe(url,title,trigger=document.activeElement){
     pending.tracksLoaded=true;
     pending.unavailableCount=tracks.filter(entry=>!(entry.trackData||entry)?.id).length;
     $("probe-summary").textContent=`${tracks.length} tracks · ${data.albumData?.attributes?.name||""}`;
+    const filterSettings=data.filter_settings||{
+      prevent_duplicate_songs:currentSettings["prevent-duplicate-songs"]??true,
+      refuse_instrumental:currentSettings["refuse-instrumental"]??true,
+      refuse_tv_version:currentSettings["refuse-tv-version"]??true,
+    };
+    let lastProbeIdx=null;
+    const probeCheckboxes=[];
     for(const entry of tracks){
       const raw=entry.trackData||entry, attrs=raw.attributes||{}, line=el("div",undefined,"probe-track"),top=el("div",undefined,"probe-track-top"),check=el("input");
-      check.type="checkbox";check.checked=Boolean(raw.id);check.disabled=!raw.id;check.value=String(raw.id||"");
-      check.setAttribute("aria-label",`Select ${attrs.name||raw.id||"track"}`);check.onchange=updateSelection;
+      const fallbackVer=classifyTrackTitleJS(attrs.name);
+      const flags=entry.filter_flags||{
+        is_duplicate:Boolean(raw.id&&getItemStatus({id:String(raw.id),type:raw.type||"songs",appleMusicUrl:attrs.url||null}).downloaded),
+        is_instrumental:fallbackVer.is_instrumental,
+        is_tv_version:fallbackVer.is_tv_version,
+        auto_uncheck:false,
+      };
+      const shouldAutoUncheck=Boolean(
+        (filterSettings.prevent_duplicate_songs&&flags.is_duplicate)||
+        (filterSettings.refuse_instrumental&&flags.is_instrumental)||
+        (filterSettings.refuse_tv_version&&flags.is_tv_version)
+      );
+      check.type="checkbox";check.checked=Boolean(raw.id)&&!shouldAutoUncheck;check.disabled=!raw.id;check.value=String(raw.id||"");
+      check.dataset.flagged=String(Boolean(flags.is_duplicate||flags.is_instrumental||flags.is_tv_version));
+      check.setAttribute("aria-label",`Select ${attrs.name||raw.id||"track"}`);
+      const pIdx=probeCheckboxes.length;
+      if(raw.id)probeCheckboxes.push(check);
+      check.onclick=(ev)=>{
+        if(ev.shiftKey&&lastProbeIdx!==null&&lastProbeIdx>=0&&lastProbeIdx<probeCheckboxes.length&&!check.disabled){
+          const start=Math.min(lastProbeIdx,pIdx),end=Math.max(lastProbeIdx,pIdx);
+          for(let i=start;i<=end;i++){
+            if(!probeCheckboxes[i].disabled)probeCheckboxes[i].checked=check.checked;
+          }
+        }
+        lastProbeIdx=pIdx;
+        updateSelection();
+      };
       const name=el("div");name.dataset.statusHost="1";name.append(el("div",attrs.name||raw.id||"Unavailable track","title"),el("div",[attrs.artistName,attrs.albumName].filter(Boolean).join(" · "),"meta"));
       if(raw.id){
         const trackItem={id:String(raw.id),type:raw.type||"songs",appleMusicUrl:attrs.url||null};
         line.dataset.statusItem=JSON.stringify(trackItem);
         appendStatusBadges(name,trackItem);
+      }
+      if(flags.is_duplicate||flags.is_instrumental||flags.is_tv_version){
+        const fRow=el("div",undefined,"row wrap");
+        fRow.style.marginTop="4px";
+        if(flags.is_duplicate)fRow.append(el("span","Duplicate","pill warn"));
+        if(flags.is_instrumental)fRow.append(el("span","Instrumental","pill warn"));
+        if(flags.is_tv_version)fRow.append(el("span","TV Version","pill warn"));
+        name.append(fRow);
       }
       const qList=(entry.availableQualities||[]).map(q=>q.quality||q.codec||q.label).filter(Boolean);
       const right=el("div",undefined,"row");
@@ -1093,9 +1345,11 @@ async function refreshWatches(){
 }
 async function watchAction(id,body){try{await api(`/api/watches/${id}`,{method:"PATCH",body:JSON.stringify(body)});await refreshWatches();}catch(e){alert(e.message);}}
 $("download-selected").onclick=async()=>{
-  const ids=checkboxes().filter(x=>x.checked).map(x=>x.value);
+  const selectedBoxes=checkboxes().filter(x=>x.checked);
+  const ids=selectedBoxes.map(x=>x.value);
   if(!selectedMedia||!ids.length)return;
-  const payload={url:selectedMedia.url,quality:$("quality").value,profile_id:$("profile-select").value||null,track_ids:ids,storefront:$("storefront").value||"us"};
+  const hasOverride=selectedBoxes.some(x=>x.dataset.flagged==="true");
+  const payload={url:selectedMedia.url,quality:$("quality").value,profile_id:$("profile-select").value||null,track_ids:ids,storefront:$("storefront").value||"us",force:hasOverride};
   if($("download-mode").value==="browser"){
     $("queue-message").textContent="Downloading directly to browser…";
     const res=await directBrowserDownload(payload,$("download-selected"));
@@ -1103,11 +1357,15 @@ $("download-selected").onclick=async()=>{
     return;
   }
   try{
-    await api("/api/download",{method:"POST",body:JSON.stringify(payload)});
-    $("queue-message").textContent="Added to the persistent download queue.";
-    refreshJobs();
-    refreshCatalogStatus();
-  }catch(e){$("queue-message").textContent=e.message;}
+    const res=await api("/api/download",{method:"POST",body:JSON.stringify(payload)});
+    if(res.state==="skipped"){
+      $("queue-message").textContent="All selected tracks were skipped by duplicate/version filters.";
+    }else{
+      $("queue-message").textContent="Added to the persistent download queue.";
+      refreshJobs();
+      refreshCatalogStatus();
+    }
+  }catch(e){$("queue-message").textContent=extractErrorMessage(e);}
 };
 const outputFields={
   "alac-save-folder":"ALAC folder","aac-save-folder":"AAC folder","atmos-save-folder":"Atmos folder","mv-save-folder":"Music video folder",
@@ -1333,6 +1591,9 @@ async function loadSettings(){try{const [{settings,secrets,advanced_fields},dirD
     if(checks.childElementCount)details.append(checks);
     return details;
   }));
+  $("prevent-duplicate-songs").checked=settings["prevent-duplicate-songs"]??true;
+  $("refuse-instrumental").checked=settings["refuse-instrumental"]??true;
+  $("refuse-tv-version").checked=settings["refuse-tv-version"]??true;
   $("quiet-hours-enabled").checked=Boolean(settings["quiet-hours-enabled"]);
   $("quiet-hours-start").value=settings["quiet-hours-start"]??"23:00";
   $("quiet-hours-end").value=settings["quiet-hours-end"]??"07:00";
@@ -1427,6 +1688,9 @@ $("save-settings").onclick=async()=>{
       "wrapper-v2-decrypt-host":$("setting-v2-decrypt-host").value.trim()||"127.0.0.1",
       "wrapper-v2-decrypt-port":Number($("setting-v2-decrypt-port").value||10020),
       "quiet-hours-enabled":$("quiet-hours-enabled").checked,
+      "prevent-duplicate-songs":$("prevent-duplicate-songs").checked,
+      "refuse-instrumental":$("refuse-instrumental").checked,
+      "refuse-tv-version":$("refuse-tv-version").checked,
       "quiet-hours-start":$("quiet-hours-start").value.trim()||"23:00",
       "quiet-hours-end":$("quiet-hours-end").value.trim()||"07:00",
       "quiet-hours-tz":$("quiet-hours-tz").value.trim()||"UTC",
@@ -1943,6 +2207,134 @@ $("batch-lyrics").onclick=async()=>{
     batchRunning=false;$("scan-library").disabled=false;$("library-lyrics-format").disabled=false;
     for(const entry of selected)entry.button.disabled=entry.check.disabled;
     updateLibrarySelection();
+  }
+};
+let duplicateGroups=[],dupSelectedPaths=new Set();
+const dupMatchReasonLabel={exact_hash:"Exact hash",same_track_id:"Same Track ID",normalized_metadata:"Similar metadata"};
+function formatDuplicateSummary(summary){
+  const g=summary?.group_count||0,r=summary?.removable_count||0,bytes=summary?.reclaimable_bytes||0;
+  if(!g)return "No duplicate audio files found in your library.";
+  return `${g} duplicate group${g===1?"":"s"} · ${r} removable file${r===1?"":"s"} · ${formatBytes(bytes)} reclaimable`;
+}
+function updateDupSelectionState(){
+  const selectedCount=dupSelectedPaths.size;
+  let allCheckedGroup=false;
+  for(const grp of duplicateGroups){
+    const items=grp.items||[];
+    if(items.length&&items.every(it=>dupSelectedPaths.has(it.rel_path))){
+      allCheckedGroup=true;
+      break;
+    }
+  }
+  $("dup-all-checked-warn").classList.toggle("hidden",!allCheckedGroup);
+  $("dup-clean-btn").disabled=selectedCount===0;
+  $("dup-clean-btn").textContent=selectedCount>0?`Clean Selected (${selectedCount})`:"Clean Selected";
+}
+function renderDuplicateGroups(data){
+  duplicateGroups=data?.groups||[];
+  const summary=data?.summary||{};
+  $("dup-summary-banner").textContent=formatDuplicateSummary(summary);
+  const root=$("dup-groups-list");
+  root.replaceChildren();
+  if(!duplicateGroups.length){
+    root.append(el("div","Your library has no detected duplicates.","notice ok"));
+    dupSelectedPaths.clear();
+    updateDupSelectionState();
+    return;
+  }
+  for(const grp of duplicateGroups){
+    const box=el("div",undefined,"dup-group");
+    const head=el("div",undefined,"dup-group-head");
+    const titleWrap=el("div",undefined,"row wrap");
+    titleWrap.append(el("strong",`${grp.title} — ${grp.artist}`),el("span",dupMatchReasonLabel[grp.match_reason]||grp.match_reason,"pill"));
+    head.append(titleWrap,el("span",`${formatBytes(grp.reclaimable_bytes||0)} reclaimable`,"meta"));
+    box.append(head);
+    for(const item of grp.items||[]){
+      const row=el("div",undefined,"dup-item");
+      const check=el("input");check.type="checkbox";check.checked=dupSelectedPaths.has(item.rel_path);
+      check.setAttribute("aria-label",`Select duplicate ${item.rel_path}`);
+      check.onchange=()=>{
+        if(check.checked)dupSelectedPaths.add(item.rel_path);
+        else dupSelectedPaths.delete(item.rel_path);
+        updateDupSelectionState();
+      };
+      const info=el("div");info.style.minWidth="0";
+      const pathEl=el("div",item.rel_path,"title");pathEl.style.wordBreak="break-all";
+      const metaParts=[item.codec||item.quality_tier||"Audio",formatBytes(item.size_bytes||0)];
+      if(item.sample_rate)metaParts.push(`${Math.round(item.sample_rate/100)/10}kHz`);
+      if(item.bits_per_sample)metaParts.push(`${item.bits_per_sample}-bit`);
+      if(item.bitrate)metaParts.push(`${Math.round(item.bitrate/1000)} kbps`);
+      info.append(pathEl,el("div",metaParts.join(" · "),"meta"));
+      const badge=el("span",item.keep?"KEEP":"REMOVE",item.keep?"pill ok":"pill warn");
+      row.append(check,info,badge);
+      box.append(row);
+    }
+    root.append(box);
+  }
+  updateDupSelectionState();
+}
+function selectRecommendedDuplicates(){
+  dupSelectedPaths.clear();
+  for(const grp of duplicateGroups){
+    for(const item of grp.items||[]){
+      if(!item.keep)dupSelectedPaths.add(item.rel_path);
+    }
+  }
+  renderDuplicateGroups({groups:duplicateGroups,summary:{group_count:duplicateGroups.length,removable_count:dupSelectedPaths.size,reclaimable_bytes:duplicateGroups.reduce((a,g)=>a+(g.reclaimable_bytes||0),0)}});
+}
+async function scanLibraryDuplicates(rebuild=false){
+  const btn=$("find-duplicates-btn"),panel=$("library-duplicates-panel"),errEl=$("library-scan-status");
+  btn.disabled=true;btn.textContent="Scanning duplicates…";
+  errEl.classList.add("hidden");
+  try{
+    const data=await api(`/api/library/duplicates${rebuild?"?rebuild=true":""}`);
+    panel.classList.remove("hidden");
+    duplicateGroups=data.groups||[];
+    dupSelectedPaths.clear();
+    for(const grp of duplicateGroups){
+      for(const item of grp.items||[]){
+        if(!item.keep)dupSelectedPaths.add(item.rel_path);
+      }
+    }
+    renderDuplicateGroups(data);
+  }catch(e){
+    errEl.textContent=`Duplicate scan failed: ${extractErrorMessage(e)}`;
+    errEl.classList.remove("hidden");
+  }finally{
+    btn.disabled=false;btn.textContent="Find Duplicates";
+  }
+}
+$("find-duplicates-btn").onclick=()=>scanLibraryDuplicates(false);
+$("dup-close-btn").onclick=()=>$("library-duplicates-panel").classList.add("hidden");
+$("dup-select-recommended").onclick=selectRecommendedDuplicates;
+$("dup-clear-sel").onclick=()=>{
+  dupSelectedPaths.clear();
+  renderDuplicateGroups({groups:duplicateGroups,summary:{group_count:duplicateGroups.length,removable_count:duplicateGroups.reduce((a,g)=>a+Math.max(0,(g.items||[]).length-1),0),reclaimable_bytes:duplicateGroups.reduce((a,g)=>a+(g.reclaimable_bytes||0),0)}});
+};
+$("dup-clean-btn").onclick=async()=>{
+  const paths=[...dupSelectedPaths];
+  if(!paths.length)return;
+  let totalBytes=0;
+  for(const grp of duplicateGroups){
+    for(const item of grp.items||[]){
+      if(dupSelectedPaths.has(item.rel_path))totalBytes+=Number(item.size_bytes||0);
+    }
+  }
+  const msg=`Delete ${paths.length} duplicate audio file${paths.length===1?"":"s"} (${formatBytes(totalBytes)}) from /music? This cannot be undone.`;
+  if(!confirm(msg))return;
+  const btn=$("dup-clean-btn");btn.disabled=true;btn.textContent="Cleaning…";
+  try{
+    const res=await api("/api/library/duplicates/clean",{method:"POST",body:JSON.stringify({paths})});
+    const delCount=res.deleted_count||0,freed=formatBytes(res.freed_bytes||0),errCount=(res.errors||[]).length;
+    showToast(`Cleaned ${delCount} duplicate${delCount===1?"":"s"}, freed ${freed}${errCount?` (${errCount} error${errCount===1?"":"s"})`:""}.`);
+    const libData=await api("/api/library");
+    libraryTracks=libData.tracks||[];libraryPage=1;renderLibraryPage();
+    await scanLibraryDuplicates(false);
+    refreshCatalogStatus();
+  }catch(e){
+    showToast(`Cleanup failed: ${extractErrorMessage(e)}`);
+  }finally{
+    updateDupSelectionState();
   }
 };
 async function saveArtwork(item){try{const result=await api("/api/artwork",{method:"POST",body:JSON.stringify({item_id:item.id,artwork_url:item.artworkUrl})});alert(`Saved to ${result.path}`);}catch(e){alert(e.message);}}

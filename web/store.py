@@ -10,6 +10,15 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from web.track_filters import (
+    canonical_song_url,
+    classify_track_version,
+    evaluate_track,
+    filter_flags_from_settings,
+    normalize_song_identity,
+    track_metadata_fields,
+)
+
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -351,19 +360,79 @@ class Store:
             ).fetchall()
             return [self._watch(row) for row in rows]
 
+    def _known_song_index_from_db(self, db, include_pending: bool = True):
+        track_ids: set[str] = set()
+        urls: set[str] = set()
+        song_keys: set[tuple[str, str]] = set()
+
+        for row in db.execute(
+            "SELECT track_id, title, artist FROM library_index"
+        ).fetchall():
+            if row["track_id"]:
+                track_ids.add(str(row["track_id"]))
+            key = normalize_song_identity(row["artist"], row["title"])
+            if key:
+                song_keys.add(key)
+
+        states = "('complete','pending','running')" if include_pending else "('complete')"
+        for row in db.execute(
+            f"SELECT track_id, request_json FROM jobs WHERE state IN {states}"
+        ).fetchall():
+            if row["track_id"]:
+                track_ids.add(str(row["track_id"]))
+            try:
+                req = json.loads(row["request_json"])
+            except ValueError:
+                continue
+            if not isinstance(req, dict):
+                continue
+            for tid in req.get("track_ids") or []:
+                if tid is not None and str(tid).strip():
+                    track_ids.add(str(tid).strip())
+            req_url = req.get("url")
+            # Only treat single-song URLs (not album/playlist URLs) as song-level URLs
+            if req_url and ("/song/" in str(req_url) or "?i=" in str(req_url)):
+                norm_url = canonical_song_url(req_url)
+                if norm_url:
+                    urls.add(norm_url)
+            key = normalize_song_identity(req.get("artist"), req.get("title"))
+            if key:
+                song_keys.add(key)
+
+        return track_ids, urls, song_keys
+
+    def get_known_song_index(self, include_pending: bool = True) -> dict:
+        """Return known track IDs, canonical song URLs, and normalized (artist, title) keys."""
+        with self.connect() as db:
+            track_ids, urls, song_keys = self._known_song_index_from_db(
+                db, include_pending=include_pending
+            )
+        return {
+            "track_ids": track_ids,
+            "urls": urls,
+            "song_keys": song_keys,
+        }
+
     def preview_backfill(self, watch, tracks):
         """Read-only dry-run backfill preview; does not mutate DB state."""
         would_queue = []
         already_seen = []
         unmapped = []
+        filtered = []
         with self.connect() as db:
             current = db.execute(
                 "SELECT settings_json FROM watches WHERE id=?",
                 (watch["id"],),
             ).fetchone()
             if not current:
-                return {"dry_run": True, "would_queue": [], "already_seen": [], "unmapped": []}
+                return {"dry_run": True, "would_queue": [], "already_seen": [], "unmapped": [], "filtered": []}
             settings = json.loads(current["settings_json"])
+            flags = filter_flags_from_settings(settings, default=False)
+            known_ids, known_urls, known_keys = (
+                self._known_song_index_from_db(db, include_pending=True)
+                if flags["prevent_duplicate_songs"]
+                else (set(), set(), set())
+            )
             for track in tracks:
                 track_id = str(track.get("id") or "")
                 if not track_id or not self._track_is_downloadable(track):
@@ -371,6 +440,20 @@ class Store:
                         "id": track_id,
                         "name": track.get("name") or track_id,
                         "reason": "No catalog mapping",
+                    })
+                    continue
+                ev = evaluate_track(
+                    track,
+                    known_track_ids=known_ids,
+                    known_urls=known_urls,
+                    known_song_keys=known_keys,
+                    flags=flags,
+                )
+                if "instrumental" in ev["refuse_reasons"] or "tv_version" in ev["refuse_reasons"]:
+                    filtered.append({
+                        "id": track_id,
+                        "name": track.get("name") or track_id,
+                        "reasons": [r for r in ev["refuse_reasons"] if r != "duplicate"],
                     })
                     continue
                 dedupe = _track_dedupe_key(track_id, settings)
@@ -385,6 +468,13 @@ class Store:
                         "job_id": prior["id"],
                         "job_state": prior["state"],
                     })
+                elif "duplicate" in ev["refuse_reasons"]:
+                    already_seen.append({
+                        "id": track_id,
+                        "name": track.get("name") or track_id,
+                        "url": track.get("url"),
+                        "reason": ev["duplicate_reason"] or "duplicate",
+                    })
                 else:
                     would_queue.append({
                         "id": track_id,
@@ -392,11 +482,18 @@ class Store:
                         "url": track.get("url"),
                         "quality": settings.get("watch-quality", "ALAC"),
                     })
+                    if flags["prevent_duplicate_songs"]:
+                        known_ids.add(track_id)
+                        if ev["url"]:
+                            known_urls.add(ev["url"])
+                        if ev["song_key"]:
+                            known_keys.add(ev["song_key"])
         return {
             "dry_run": True,
             "would_queue": would_queue,
             "already_seen": already_seen,
             "unmapped": unmapped,
+            "filtered": filtered,
         }
 
     def observe_snapshot(self, watch, tracks, now=None, started_at=None):
@@ -416,6 +513,12 @@ class Store:
             baseline = bool(current["baseline_done"])
             backfill = bool(current["backfill_next"])
             settings = json.loads(current["settings_json"])
+            flags = filter_flags_from_settings(settings, default=False)
+            known_ids, known_urls, known_keys = (
+                self._known_song_index_from_db(db, include_pending=True)
+                if flags["prevent_duplicate_songs"]
+                else (set(), set(), set())
+            )
             enqueue_all = backfill
             unmapped = 0
             for track in tracks:
@@ -439,6 +542,19 @@ class Store:
                 if previous and not enqueue_all:
                     duplicate_count += 1
                     continue
+                ev = evaluate_track(
+                    track,
+                    known_track_ids=known_ids,
+                    known_urls=known_urls,
+                    known_song_keys=known_keys,
+                    flags=flags,
+                )
+                if "instrumental" in ev["refuse_reasons"] or "tv_version" in ev["refuse_reasons"]:
+                    continue
+                if "duplicate" in ev["refuse_reasons"]:
+                    duplicate_count += 1
+                    continue
+                title, artist = track_metadata_fields(track)
                 request = {
                     "operation": "download",
                     "url": track.get("url"),
@@ -446,6 +562,10 @@ class Store:
                     "track_ids": [track_id],
                     "settings": settings,
                 }
+                if title:
+                    request["title"] = title
+                if artist:
+                    request["artist"] = artist
                 if current["profile_id"]:
                     request["profile_id"] = current["profile_id"]
                 if settings.get("profile-name"):
@@ -467,6 +587,12 @@ class Store:
                     ),
                 )
                 jobs_added += cursor.rowcount
+                if cursor.rowcount and flags["prevent_duplicate_songs"]:
+                    known_ids.add(track_id)
+                    if ev["url"]:
+                        known_urls.add(ev["url"])
+                    if ev["song_key"]:
+                        known_keys.add(ev["song_key"])
                 if not cursor.rowcount:
                     duplicate_count += 1
                     prior = db.execute(

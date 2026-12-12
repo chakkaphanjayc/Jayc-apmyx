@@ -30,6 +30,17 @@ from backend.shared.lyrics import extras_for, render_lyrics
 from src.core.bridge_client import request_for, run_request
 
 from . import apple
+from .library_duplicates import clean_library_duplicates, find_library_duplicates
+from .track_filters import (
+    PREVENT_DUPLICATE_SONGS_KEY,
+    REFUSE_INSTRUMENTAL_KEY,
+    REFUSE_TV_VERSION_KEY,
+    canonical_song_url,
+    evaluate_track,
+    evaluate_tracks_for_download,
+    extract_track_id,
+    filter_flags_from_settings,
+)
 from .wrapper_auth import WrapperAuthManager
 from .service import (
     WebService,
@@ -102,6 +113,40 @@ class DownloadRequest(MediaRequest):
     title: str | None = None
     artist: str | None = None
     artwork_url: str | None = None
+    force: bool = False
+
+
+class DownloadBatchItem(BaseModel):
+    url: str
+    title: str | None = None
+    artist: str | None = None
+    artwork_url: str | None = None
+    type: str | None = None
+
+
+class BatchDownloadRequest(BaseModel):
+    items: list[DownloadBatchItem] = Field(..., min_length=1, max_length=500)
+    quality: str | None = None
+    profile_id: str | None = None
+    storefront: str | None = None
+    force: bool = False
+
+
+class WatchBatchItem(BaseModel):
+    url: str
+    name: str | None = None
+    kind: str = "catalog"
+
+
+class BatchWatchRequest(BaseModel):
+    items: list[WatchBatchItem] = Field(..., min_length=1, max_length=200)
+    interval_seconds: int = Field(default=900, ge=60, le=86400)
+    quality: str | None = None
+    profile_id: str | None = None
+
+
+class LibraryDuplicatesCleanRequest(BaseModel):
+    paths: list[str] = Field(..., min_length=1, max_length=5000)
 
 
 class ProfileCreateRequest(BaseModel):
@@ -347,12 +392,176 @@ def video_preview(video_id: str, storefront: str = "us"):
         raise HTTPException(502, "Apple Music returned an invalid preview URL.")
     return item
 
+def _annotate_probe_result(result: dict, settings: dict) -> dict:
+    """Attach duplicate/instrumental/TV-version classification flags to probed tracks."""
+    if not isinstance(result, dict):
+        return result
+    tracks = result.get("tracks")
+    if not isinstance(tracks, list) or not tracks:
+        return result
+    flags = filter_flags_from_settings(settings, default=True)
+    known = service.store.get_known_song_index(include_pending=True)
+    for entry in tracks:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("trackData") if isinstance(entry.get("trackData"), dict) else entry
+        ev = evaluate_track(
+            raw,
+            known_track_ids=known["track_ids"],
+            known_urls=known["urls"],
+            known_song_keys=known["song_keys"],
+            flags=flags,
+        )
+        entry["filter_flags"] = {
+            "is_duplicate": ev["is_duplicate"],
+            "duplicate_reason": ev["duplicate_reason"],
+            "is_instrumental": ev["is_instrumental"],
+            "is_tv_version": ev["is_tv_version"],
+            "refuse_reasons": ev["refuse_reasons"],
+            "auto_uncheck": bool(ev["refuse_reasons"]),
+        }
+    result["filter_settings"] = flags
+    return result
+
+
+def _prepare_filtered_download(
+    *,
+    url: str,
+    settings: dict,
+    track_ids: list[str] | None = None,
+    title: str | None = None,
+    artist: str | None = None,
+    force: bool = False,
+    known_index: dict | None = None,
+) -> dict:
+    """Apply duplicate & version filtering to a download target.
+
+    Returns a dict with:
+      - allowed: bool
+      - track_ids: list[str] | None
+      - skipped_duplicates: list[dict]
+      - skipped_filtered: list[dict]
+    """
+    if force:
+        return {
+            "allowed": True,
+            "track_ids": track_ids,
+            "skipped_duplicates": [],
+            "skipped_filtered": [],
+        }
+
+    flags = filter_flags_from_settings(settings, default=True)
+    if not any(flags.values()):
+        return {
+            "allowed": True,
+            "track_ids": track_ids,
+            "skipped_duplicates": [],
+            "skipped_filtered": [],
+        }
+
+    known = known_index or service.store.get_known_song_index(include_pending=True)
+    parts = urlsplit(url)
+    is_collection = ("/album/" in parts.path or "/playlist/" in parts.path) and "i=" not in parts.query
+
+    # Expand album/playlist tracks when track_ids were not explicitly chosen
+    if is_collection and track_ids is None:
+        try:
+            storefront = settings.get("storefront", "us")
+            _, expanded_tracks = apple._snapshot_public(url, storefront)
+        except Exception:
+            expanded_tracks = None
+        if expanded_tracks:
+            eval_res = evaluate_tracks_for_download(
+                expanded_tracks,
+                known_track_ids=known["track_ids"],
+                known_urls=known["urls"],
+                known_song_keys=known["song_keys"],
+                settings=settings,
+                default_enabled=True,
+            )
+            allowed_ids = [str(t["id"]) for t in eval_res["allowed"] if t.get("id")]
+            if not allowed_ids:
+                return {
+                    "allowed": False,
+                    "track_ids": [],
+                    "skipped_duplicates": eval_res["skipped_duplicates"],
+                    "skipped_filtered": eval_res["skipped_filtered"],
+                }
+            # Update known index in-place for batch callers
+            if flags["prevent_duplicate_songs"]:
+                for t in eval_res["allowed"]:
+                    if t.get("id"):
+                        known["track_ids"].add(str(t["id"]))
+                    t_url = canonical_song_url(t.get("url"))
+                    if t_url:
+                        known["urls"].add(t_url)
+            return {
+                "allowed": True,
+                "track_ids": allowed_ids,
+                "skipped_duplicates": eval_res["skipped_duplicates"],
+                "skipped_filtered": eval_res["skipped_filtered"],
+            }
+
+    # Single song or explicit track_ids
+    synthetic_tracks: list[dict] = []
+    if track_ids:
+        for tid in track_ids:
+            synthetic_tracks.append(
+                {
+                    "id": str(tid),
+                    "url": url if len(track_ids) == 1 else None,
+                    "name": title if len(track_ids) == 1 else "",
+                    "artist": artist if len(track_ids) == 1 else "",
+                }
+            )
+    else:
+        synthetic_tracks.append(
+            {
+                "id": extract_track_id(url),
+                "url": url,
+                "name": title or "",
+                "artist": artist or "",
+            }
+        )
+
+    eval_res = evaluate_tracks_for_download(
+        synthetic_tracks,
+        known_track_ids=known["track_ids"],
+        known_urls=known["urls"],
+        known_song_keys=known["song_keys"],
+        settings=settings,
+        default_enabled=True,
+    )
+    if not eval_res["allowed"]:
+        return {
+            "allowed": False,
+            "track_ids": [],
+            "skipped_duplicates": eval_res["skipped_duplicates"],
+            "skipped_filtered": eval_res["skipped_filtered"],
+        }
+    if flags["prevent_duplicate_songs"]:
+        for t in eval_res["allowed"]:
+            if t.get("id"):
+                known["track_ids"].add(str(t["id"]))
+            t_url = canonical_song_url(t.get("url"))
+            if t_url:
+                known["urls"].add(t_url)
+    allowed_ids = [str(t["id"]) for t in eval_res["allowed"] if t.get("id")] if track_ids is not None else track_ids
+    return {
+        "allowed": True,
+        "track_ids": allowed_ids,
+        "skipped_duplicates": eval_res["skipped_duplicates"],
+        "skipped_filtered": eval_res["skipped_filtered"],
+    }
+
+
 @app.post("/api/probe", dependencies=[Depends(require_login)])
 def probe(body: MediaRequest):
     try:
         apple.validate_music_url(body.url)
         settings = body.settings or current_settings()
-        return run_request(request_for("probe", body.url, settings))
+        result = run_request(request_for("probe", body.url, settings))
+        return _annotate_probe_result(result, settings)
     except (ValueError, BackendError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -381,7 +590,7 @@ def probe_stream(body: MediaRequest):
                     events.put(ev)
 
             result = run_request(request_for("probe", body.url, settings), callback=on_event)
-            events.put({"event": "result", "data": result})
+            events.put({"event": "result", "data": _annotate_probe_result(result, settings)})
         except Exception as exc:
             events.put({"event": "error", "message": str(exc)})
         finally:
@@ -412,12 +621,32 @@ def download(body: DownloadRequest):
             explicit_quality=body.quality,
             validate_paths=True,
         )
+        if body.storefront:
+            sf = body.storefront.strip().lower()
+            if len(sf) == 2 and sf.isascii() and sf.isalpha():
+                settings["storefront"] = sf
+        filtered = _prepare_filtered_download(
+            url=body.url,
+            settings=settings,
+            track_ids=body.track_ids,
+            title=body.title,
+            artist=body.artist,
+            force=body.force,
+        )
+        if not filtered["allowed"]:
+            return {
+                "id": None,
+                "state": "skipped",
+                "skipped_duplicates": filtered["skipped_duplicates"],
+                "skipped_filtered": filtered["skipped_filtered"],
+            }
+        effective_track_ids = filtered["track_ids"]
         request = request_for(
             "download",
             body.url,
             settings,
             quality=quality,
-            **({"track_ids": body.track_ids} if body.track_ids is not None else {}),
+            **({"track_ids": effective_track_ids} if effective_track_ids is not None else {}),
         )
         if profile:
             request["profile_id"] = profile["id"]
@@ -430,9 +659,102 @@ def download(body: DownloadRequest):
             request["artwork_url"] = body.artwork_url
         job_id = service.store.enqueue(request)
         service.wake()
-        return {"id": job_id, "state": "pending"}
+        return {
+            "id": job_id,
+            "state": "pending",
+            "skipped_duplicates": filtered["skipped_duplicates"],
+            "skipped_filtered": filtered["skipped_filtered"],
+        }
     except (ValueError, BackendError) as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/downloads/batch", dependencies=[Depends(require_login)])
+def batch_downloads(body: BatchDownloadRequest):
+    require_music_mount()
+    try:
+        resolved_settings, quality, profile = _resolve_profile_settings(
+            current_settings(),
+            profile_id=body.profile_id,
+            explicit_quality=body.quality,
+            validate_paths=True,
+        )
+        if body.storefront:
+            sf = body.storefront.strip().lower()
+            if len(sf) != 2 or not sf.isascii() or not sf.isalpha():
+                raise HTTPException(422, "Storefront must be a two-letter code.")
+            resolved_settings["storefront"] = sf
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    known_index = service.store.get_known_song_index(include_pending=True)
+    seen_in_batch: set[str] = set()
+    queued = []
+    skipped_duplicates = []
+    skipped_filtered = []
+    invalid = []
+
+    for item in body.items:
+        raw_url = (item.url or "").strip()
+        if not raw_url:
+            invalid.append({"url": raw_url, "error": "Empty URL"})
+            continue
+        norm = canonical_song_url(raw_url)
+        if norm in seen_in_batch:
+            skipped_duplicates.append({"url": raw_url, "name": item.title or raw_url, "reason": "batch_duplicate"})
+            continue
+        seen_in_batch.add(norm)
+        try:
+            url = _validate_media_url(raw_url)
+        except HTTPException as exc:
+            invalid.append({"url": raw_url, "error": exc.detail})
+            continue
+        if service.store.has_active_job(url, quality=quality, profile_id=body.profile_id):
+            skipped_duplicates.append({"url": url, "name": item.title or url, "reason": "active_job"})
+            continue
+
+        job_settings = dict(resolved_settings)
+        filtered = _prepare_filtered_download(
+            url=url,
+            settings=job_settings,
+            title=item.title,
+            artist=item.artist,
+            force=body.force,
+            known_index=known_index,
+        )
+        skipped_duplicates.extend(filtered["skipped_duplicates"])
+        skipped_filtered.extend(filtered["skipped_filtered"])
+        if not filtered["allowed"]:
+            continue
+
+        effective_track_ids = filtered["track_ids"]
+        request = request_for(
+            "download",
+            url,
+            job_settings,
+            quality=quality,
+            **({"track_ids": effective_track_ids} if effective_track_ids is not None else {}),
+        )
+        if profile:
+            request["profile_id"] = profile["id"]
+            request["profile_name"] = profile["name"]
+        if item.title:
+            request["title"] = item.title
+        if item.artist:
+            request["artist"] = item.artist
+        if item.artwork_url:
+            request["artwork_url"] = item.artwork_url
+        job_id = service.store.enqueue(request)
+        queued.append({"id": job_id, "url": url, "title": item.title, "state": "pending"})
+
+    if queued:
+        service.wake()
+    return {
+        "queued": queued,
+        "skipped_duplicates": skipped_duplicates,
+        "skipped_filtered": skipped_filtered,
+        "invalid": invalid,
+    }
 
 
 class BatchJobsRequest(BaseModel):
@@ -488,10 +810,12 @@ def batch_paste_jobs(body: BatchPasteRequest):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    known_index = service.store.get_known_song_index(include_pending=True)
     seen_in_batch: set[str] = set()
     queued = []
     invalid = []
     duplicate_skipped = []
+    filtered_skipped = []
 
     for raw_line in body.urls_text.splitlines():
         line = raw_line.strip()
@@ -510,7 +834,25 @@ def batch_paste_jobs(body: BatchPasteRequest):
             duplicate_skipped.append(url)
             continue
         job_settings = dict(resolved_settings)
-        request = request_for("download", url, job_settings, quality=quality)
+        filtered = _prepare_filtered_download(
+            url=url,
+            settings=job_settings,
+            known_index=known_index,
+        )
+        if not filtered["allowed"]:
+            if filtered["skipped_duplicates"]:
+                duplicate_skipped.append(url)
+            else:
+                filtered_skipped.extend(filtered["skipped_filtered"])
+            continue
+        effective_track_ids = filtered["track_ids"]
+        request = request_for(
+            "download",
+            url,
+            job_settings,
+            quality=quality,
+            **({"track_ids": effective_track_ids} if effective_track_ids is not None else {}),
+        )
         if profile:
             request["profile_id"] = profile["id"]
             request["profile_name"] = profile["name"]
@@ -523,6 +865,7 @@ def batch_paste_jobs(body: BatchPasteRequest):
         "queued": queued,
         "invalid": invalid,
         "duplicate_skipped": duplicate_skipped,
+        "filtered_skipped": filtered_skipped,
     }
 
 
@@ -692,6 +1035,89 @@ def create_watch(body: WatchRequest):
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.post("/api/watches/batch", dependencies=[Depends(require_login)])
+def batch_create_watches(body: BatchWatchRequest):
+    require_music_mount()
+    try:
+        settings, quality, profile = _resolve_profile_settings(
+            current_settings(),
+            profile_id=body.profile_id,
+            explicit_quality=body.quality,
+            validate_paths=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    settings["watch-quality"] = quality
+    existing_watches = service.store.list_watches()
+    existing_urls = {canonical_song_url(w.get("url")) for w in existing_watches if w.get("url")}
+    existing_keys = set(service.store.get_catalog_status().get("watchlisted_keys") or [])
+
+    created = []
+    skipped_existing = []
+    skipped_non_watchable = []
+    invalid = []
+    seen_in_batch: set[str] = set()
+
+    for item in body.items:
+        raw_url = (item.url or "").strip()
+        if not raw_url:
+            invalid.append({"url": raw_url, "error": "Empty URL"})
+            continue
+        kind = item.kind or "catalog"
+        if kind not in {"catalog", "library", "favorites"}:
+            invalid.append({"url": raw_url, "error": "Invalid watch source."})
+            continue
+        if kind == "library" and settings.get("wrapper") != "wrapper-v2":
+            invalid.append({"url": raw_url, "error": "Authenticated library watches require Wrapper v2."})
+            continue
+        try:
+            parts = apple.validate_music_url(raw_url)
+        except ValueError as exc:
+            invalid.append({"url": raw_url, "error": str(exc)})
+            continue
+        if "/playlist/" not in parts.path and "/album/" not in parts.path:
+            skipped_non_watchable.append({"url": raw_url, "name": item.name or raw_url})
+            continue
+        norm_url = canonical_song_url(raw_url)
+        if norm_url in existing_urls or norm_url in seen_in_batch:
+            skipped_existing.append({"url": raw_url, "name": item.name or raw_url})
+            continue
+        # Also check canonical playlist/album key
+        segs = [s for s in parts.path.split("/") if s]
+        item_key = None
+        for idx, seg in enumerate(segs):
+            if seg in ("album", "playlist") and idx + 1 < len(segs) and segs[-1]:
+                item_key = f"{seg}:{segs[-1]}"
+                break
+        if item_key and item_key in existing_keys:
+            skipped_existing.append({"url": raw_url, "name": item.name or raw_url})
+            continue
+
+        seen_in_batch.add(norm_url)
+        watch_id = service.store.create_watch(
+            raw_url,
+            kind,
+            item.name or "Apple Music playlist",
+            body.interval_seconds,
+            dict(settings),
+            profile_id=profile["id"] if profile else None,
+        )
+        existing_urls.add(norm_url)
+        if item_key:
+            existing_keys.add(item_key)
+        created.append({"id": watch_id, "url": raw_url, "name": item.name or "Apple Music playlist"})
+
+    if created:
+        service.wake()
+    return {
+        "created": created,
+        "skipped_existing": skipped_existing,
+        "skipped_non_watchable": skipped_non_watchable,
+        "invalid": invalid,
+    }
+
+
 @app.get("/api/watches/{watch_id}/runs", dependencies=[Depends(require_login)])
 def list_watch_runs(watch_id: str, limit: int = 50):
     if not service.store.get_watch(watch_id):
@@ -820,9 +1246,14 @@ def put_settings(body: SettingsRequest):
             low, high = INTEGER_RANGES[key]
             if type(value) is not int or not low <= value <= high:
                 raise HTTPException(422, f"{key} must be an integer from {low} to {high}.")
-        if key == "quiet-hours-enabled" and value is not None:
+        if key in (
+            "quiet-hours-enabled",
+            PREVENT_DUPLICATE_SONGS_KEY,
+            REFUSE_INSTRUMENTAL_KEY,
+            REFUSE_TV_VERSION_KEY,
+        ) and value is not None:
             if type(value) is not bool:
-                raise HTTPException(422, "quiet-hours-enabled must be a boolean.")
+                raise HTTPException(422, f"{key} must be a boolean.")
         if key in ("quiet-hours-start", "quiet-hours-end") and value is not None:
             try:
                 parse_hhmm(value)
@@ -1448,6 +1879,7 @@ def _scan_library(rebuild: bool = False) -> dict:
                 "bitrate": entry["bitrate"],
                 "sample_rate": entry["sample_rate"],
                 "bits_per_sample": entry["bits_per_sample"],
+                "size_bytes": entry["size_bytes"],
                 "has_lyrics": (str(path.parent), path.stem) in lyric_stems,
             }
         )
@@ -1489,6 +1921,30 @@ def library_quality_gaps(rebuild: bool = False):
         "summary": scanned["quality_summary"],
         "gaps": gaps,
         "index": scanned["index"],
+    }
+
+
+@app.get("/api/library/duplicates", dependencies=[Depends(require_login)])
+@app.post("/api/library/duplicates/scan", dependencies=[Depends(require_login)])
+def library_duplicates(rebuild: bool = False):
+    scanned = _scan_library(rebuild=rebuild)
+    result = find_library_duplicates(scanned["tracks"], music_dir())
+    return {
+        "groups": result["groups"],
+        "summary": result["summary"],
+        "index": scanned["index"],
+    }
+
+
+@app.post("/api/library/duplicates/clean", dependencies=[Depends(require_login)])
+def library_duplicates_clean(body: LibraryDuplicatesCleanRequest):
+    require_music_mount()
+    result = clean_library_duplicates(body.paths, music_dir())
+    if result["deleted"]:
+        service.store.sync_library_index([], missing_paths=result["deleted"], rebuild=False)
+    return {
+        **result,
+        "catalog_status": service.store.get_catalog_status(),
     }
 
 

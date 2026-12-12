@@ -75,6 +75,7 @@ class Store:
                     self._migrate_v2(connection)
                     connection.execute("PRAGMA user_version = 2")
                 self._ensure_library_index(connection)
+                self._ensure_jobs_error_details(connection)
                 # A process killed during a bridge call must leave work restartable.
                 connection.execute(
                     """UPDATE jobs SET state='pending', attempts=MAX(0,attempts-1),
@@ -192,6 +193,15 @@ class Store:
                 ON library_index(below_lossless, quality_tier);
             """
         )
+
+    @staticmethod
+    def _ensure_jobs_error_details(db):
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        if "error_details_json" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN error_details_json TEXT")
 
     # ---- Profiles ----
 
@@ -590,11 +600,20 @@ class Store:
             result["request"] = json.loads(result.pop("request_json"))
             return result
 
-    def finish_job(self, job_id, success, error=None, retryable=False, skipped=False, max_attempts=MAX_JOB_ATTEMPTS, retry_delay=60, retry_multiplier=2, now=None):
+    def finish_job(self, job_id, success, error=None, retryable=False, skipped=False, max_attempts=MAX_JOB_ATTEMPTS, retry_delay=60, retry_multiplier=2, now=None, error_details=None):
         now = time.time() if now is None else now
         limit = max(1, int(max_attempts or MAX_JOB_ATTEMPTS))
         base_delay = max(10, int(retry_delay or 60))
         multiplier = max(1, min(5, int(retry_multiplier or 2)))
+        details_json = None
+        if not success:
+            if isinstance(error_details, dict):
+                payload = dict(error_details)
+                payload.setdefault("message", str(error or ""))
+                payload.setdefault("timestamp", now)
+                details_json = _json(payload)
+            elif error is not None:
+                details_json = _json({"message": str(error), "timestamp": now})
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -604,7 +623,7 @@ class Store:
                 return
             if success:
                 db.execute(
-                    "UPDATE jobs SET state='complete',error=NULL,updated=? WHERE id=?",
+                    "UPDATE jobs SET state='complete',error=NULL,error_details_json=NULL,updated=? WHERE id=?",
                     (now, job_id),
                 )
                 if row["watch_id"] and row["track_id"]:
@@ -623,25 +642,25 @@ class Store:
                             )
             elif skipped:
                 db.execute(
-                    "UPDATE jobs SET state='skipped',error=?,updated=? WHERE id=?",
-                    (f"Skipped: {error}"[:1000], now, job_id),
+                    "UPDATE jobs SET state='skipped',error=?,error_details_json=?,updated=? WHERE id=?",
+                    (f"Skipped: {error}"[:1000], details_json, now, job_id),
                 )
             elif retryable and row["attempts"] < limit:
                 delay = min(86400, base_delay * (multiplier ** max(0, row["attempts"] - 1)))
                 db.execute(
-                    """UPDATE jobs SET state='pending',error=?,available_at=?,updated=?
+                    """UPDATE jobs SET state='pending',error=?,error_details_json=?,available_at=?,updated=?
                        WHERE id=?""",
-                    (str(error)[:1000], now + delay, now, job_id),
+                    (str(error)[:1000], details_json, now + delay, now, job_id),
                 )
             elif retryable and row["attempts"] >= limit:
                 db.execute(
-                    "UPDATE jobs SET state='failed',error=?,updated=? WHERE id=?",
-                    (f"Stopped after {row['attempts']} attempts: {error}"[:1000], now, job_id),
+                    "UPDATE jobs SET state='failed',error=?,error_details_json=?,updated=? WHERE id=?",
+                    (f"Stopped after {row['attempts']} attempts: {error}"[:1000], details_json, now, job_id),
                 )
             else:
                 db.execute(
-                    "UPDATE jobs SET state='failed',error=?,updated=? WHERE id=?",
-                    (str(error)[:1000], now, job_id),
+                    "UPDATE jobs SET state='failed',error=?,error_details_json=?,updated=? WHERE id=?",
+                    (str(error)[:1000], details_json, now, job_id),
                 )
 
     def cancel_job(self, job_id):
@@ -656,7 +675,7 @@ class Store:
         now = time.time()
         with self.connect() as db:
             return db.execute(
-                """UPDATE jobs SET state='pending',attempts=0,error=NULL,available_at=?,updated=?
+                """UPDATE jobs SET state='pending',attempts=0,error=NULL,error_details_json=NULL,available_at=?,updated=?
                    WHERE id=? AND state IN ('failed','skipped','cancelled')""",
                 (now, now, job_id),
             ).rowcount == 1
@@ -667,7 +686,7 @@ class Store:
         with self.connect() as db:
             for job_id in dict.fromkeys(job_ids):
                 changed = db.execute(
-                    """UPDATE jobs SET state='pending',attempts=0,error=NULL,available_at=?,updated=?
+                    """UPDATE jobs SET state='pending',attempts=0,error=NULL,error_details_json=NULL,available_at=?,updated=?
                        WHERE id=? AND state IN ('failed','skipped','cancelled')""",
                     (now, now, job_id),
                 ).rowcount
@@ -709,6 +728,14 @@ class Store:
             for row in rows:
                 item = dict(row)
                 item["request"] = json.loads(item.pop("request_json"))
+                raw_details = item.pop("error_details_json", None)
+                if raw_details:
+                    try:
+                        item["error_details"] = json.loads(raw_details)
+                    except ValueError:
+                        item["error_details"] = None
+                else:
+                    item["error_details"] = None
                 result.append(item)
             return result
 
@@ -796,4 +823,99 @@ class Store:
     def clear_library_index(self):
         with self.connect() as db:
             db.execute("DELETE FROM library_index")
+
+    def get_catalog_status(self):
+        """Return downloaded and watchlisted track IDs, canonical keys, and URLs."""
+        from urllib.parse import parse_qsl, urlsplit
+
+        def normalize_url(url):
+            raw = str(url or "").strip()
+            if not raw:
+                return ""
+            parts = urlsplit(raw)
+            if not parts.scheme or not parts.netloc:
+                return raw.rstrip("/")
+            query = [(k, v) for k, v in parse_qsl(parts.query) if k == "i"]
+            qs = f"?{query[0][0]}={query[0][1]}" if query else ""
+            return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}{qs}"
+
+        def catalog_key(url):
+            raw = str(url or "").strip()
+            if not raw:
+                return None
+            parts = urlsplit(raw)
+            query = dict(parse_qsl(parts.query))
+            if query.get("i"):
+                return f"song:{query['i']}"
+            segs = [s for s in parts.path.split("/") if s]
+            for idx, seg in enumerate(segs):
+                if seg in ("album", "playlist", "song", "music-video"):
+                    item_id = segs[-1]
+                    if idx + 1 < len(segs) and item_id:
+                        return f"{seg}:{item_id}"
+            return None
+
+        downloaded_track_ids = set()
+        downloaded_keys = set()
+        downloaded_urls = set()
+        watchlisted_keys = set()
+        watchlisted_urls = set()
+        watchlisted_track_ids = set()
+
+        with self.connect() as db:
+            for row in db.execute(
+                "SELECT DISTINCT track_id FROM library_index WHERE track_id IS NOT NULL AND track_id != ''"
+            ).fetchall():
+                downloaded_track_ids.add(str(row["track_id"]))
+
+            for row in db.execute(
+                "SELECT track_id, request_json FROM jobs WHERE state='complete'"
+            ).fetchall():
+                if row["track_id"]:
+                    tid = str(row["track_id"])
+                    downloaded_track_ids.add(tid)
+                    downloaded_keys.add(f"song:{tid}")
+                try:
+                    req = json.loads(row["request_json"])
+                except ValueError:
+                    req = {}
+                for tid in req.get("track_ids") or []:
+                    if tid:
+                        s_tid = str(tid)
+                        downloaded_track_ids.add(s_tid)
+                        downloaded_keys.add(f"song:{s_tid}")
+                url = req.get("url")
+                if url:
+                    norm = normalize_url(url)
+                    if norm:
+                        downloaded_urls.add(norm)
+                    key = catalog_key(url)
+                    if key:
+                        downloaded_keys.add(key)
+                        if key.startswith("song:"):
+                            downloaded_track_ids.add(key.split(":", 1)[1])
+
+            for row in db.execute("SELECT url FROM watches").fetchall():
+                url = row["url"]
+                norm = normalize_url(url)
+                if norm:
+                    watchlisted_urls.add(norm)
+                key = catalog_key(url)
+                if key:
+                    watchlisted_keys.add(key)
+
+            for row in db.execute("SELECT DISTINCT track_id FROM watch_tracks").fetchall():
+                if row["track_id"]:
+                    tid = str(row["track_id"])
+                    watchlisted_track_ids.add(tid)
+                    watchlisted_keys.add(f"song:{tid}")
+
+        return {
+            "downloaded_track_ids": sorted(downloaded_track_ids),
+            "downloaded_keys": sorted(downloaded_keys),
+            "downloaded_urls": sorted(downloaded_urls),
+            "watchlisted_keys": sorted(watchlisted_keys),
+            "watchlisted_urls": sorted(watchlisted_urls),
+            "watchlisted_track_ids": sorted(watchlisted_track_ids),
+        }
 

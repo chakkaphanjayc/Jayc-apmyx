@@ -436,7 +436,7 @@ def download(body: DownloadRequest):
 
 
 class BatchJobsRequest(BaseModel):
-    job_ids: list[str] = Field(..., min_length=1, max_length=200)
+    job_ids: list[str] = Field(..., min_length=1, max_length=5000)
 
 
 def _default_max_attempts() -> int:
@@ -535,7 +535,7 @@ def batch_retry_jobs(body: BatchJobsRequest):
     if retried:
         service.wake()
     default_max = _default_max_attempts()
-    jobs_by_id = {job["id"]: job for job in service.store.list_jobs(limit=1000)}
+    jobs_by_id = {job["id"]: job for job in service.store.list_jobs(limit=0)}
     updated_jobs = [
         _enrich_job(jobs_by_id[job_id], default_max)
         for job_id in unique_ids
@@ -560,7 +560,7 @@ def batch_cancel_jobs(body: BatchJobsRequest):
         else:
             skipped.append(job_id)
     default_max = _default_max_attempts()
-    jobs_by_id = {job["id"]: job for job in service.store.list_jobs(limit=1000)}
+    jobs_by_id = {job["id"]: job for job in service.store.list_jobs(limit=0)}
     updated_jobs = [
         _enrich_job(jobs_by_id[job_id], default_max)
         for job_id in unique_ids
@@ -1470,6 +1470,11 @@ def _scan_library(rebuild: bool = False) -> dict:
 @app.get("/api/library", dependencies=[Depends(require_login)])
 def local_library(rebuild: bool = False):
     return _scan_library(rebuild=rebuild)
+
+
+@app.get("/api/catalog/status", dependencies=[Depends(require_login)])
+def catalog_status():
+    return service.store.get_catalog_status()
 
 
 @app.get("/api/library/gaps", dependencies=[Depends(require_login)])

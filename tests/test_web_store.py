@@ -301,6 +301,103 @@ class WatchStoreTests(unittest.TestCase):
         self.assertEqual(runs[0]["error_count"], 1)
         self.assertIn("Network timeout", runs[0]["error_message"])
 
+    def test_batch_retry_jobs_over_200_items(self):
+        job_ids = []
+        for idx in range(250):
+            jid = self.store.enqueue(
+                {"url": f"https://music.apple.com/us/song/test/{1000 + idx}", "quality": "ALAC"},
+                dedupe_key=f"batch-250-{idx}",
+            )
+            self.store.claim_job()
+            self.store.finish_job(jid, False, f"Failure {idx}")
+            job_ids.append(jid)
+        retried = self.store.retry_jobs(job_ids)
+        self.assertEqual(len(retried), 250)
+        jobs = {j["id"]: j for j in self.store.list_jobs(limit=0)}
+        for jid in job_ids:
+            self.assertEqual(jobs[jid]["state"], "pending")
+            self.assertIsNone(jobs[jid]["error"])
+            self.assertIsNone(jobs[jid]["error_details"])
+
+    def test_job_error_details_persisted_and_cleared(self):
+        jid = self.store.enqueue(
+            {"url": "https://music.apple.com/us/song/test/999", "quality": "ALAC"},
+            dedupe_key="err-detail-1",
+        )
+        self.store.claim_job()
+        self.store.finish_job(
+            jid,
+            False,
+            "Wrapper returned 502",
+            error_details={
+                "message": "Wrapper returned 502 Bad Gateway",
+                "code": "wrapper_502",
+                "type": "BackendError",
+                "stage": "Decrypting",
+                "retryable": False,
+                "attempt": 1,
+                "timestamp": 1700000000.0,
+                "details": "Upstream stack trace line 1",
+            },
+        )
+        job = self.store.get_job(jid)
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["error"], "Wrapper returned 502")
+        self.assertEqual(job["error_details"]["code"], "wrapper_502")
+        self.assertEqual(job["error_details"]["stage"], "Decrypting")
+        self.assertEqual(job["error_details"]["details"], "Upstream stack trace line 1")
+
+        self.assertTrue(self.store.retry_job(jid))
+        retried_job = self.store.get_job(jid)
+        self.assertEqual(retried_job["state"], "pending")
+        self.assertIsNone(retried_job["error"])
+        self.assertIsNone(retried_job["error_details"])
+
+    def test_get_catalog_status_for_songs_albums_playlists(self):
+        # Completed album job
+        album_job = self.store.enqueue(
+            {"url": "https://music.apple.com/us/album/my-album/555111?l=en-US", "quality": "ALAC"},
+            dedupe_key="cat-album-555111",
+        )
+        self.store.claim_job()
+        self.store.finish_job(album_job, True)
+
+        # Completed song-in-album (?i=) job
+        song_job = self.store.enqueue(
+            {"url": "https://music.apple.com/us/album/other-album/666222?i=777333", "quality": "ALAC"},
+            dedupe_key="cat-song-777333",
+        )
+        self.store.claim_job()
+        self.store.finish_job(song_job, True)
+
+        # Library index track
+        self.store.sync_library_index(
+            [
+                {
+                    "rel_path": "Artist/Album/01 Track.m4a",
+                    "mtime_ns": 1,
+                    "size_bytes": 100,
+                    "track_id": "888444",
+                    "title": "Track",
+                    "artist": "Artist",
+                    "album": "Album",
+                }
+            ]
+        )
+
+        # Watchlist tracks from existing self.watch
+        self.store.observe_snapshot(self.watch, [TRACK_A], now=1000.0)
+
+        status = self.store.get_catalog_status()
+        self.assertIn("album:555111", status["downloaded_keys"])
+        self.assertIn("song:777333", status["downloaded_keys"])
+        self.assertNotIn("album:666222", status["downloaded_keys"])
+        self.assertIn("777333", status["downloaded_track_ids"])
+        self.assertIn("888444", status["downloaded_track_ids"])
+        self.assertIn("playlist:pl.1", status["watchlisted_keys"])
+        self.assertIn("101", status["watchlisted_track_ids"])
+        self.assertIn("song:101", status["watchlisted_keys"])
+
 
 if __name__ == "__main__":
     unittest.main()

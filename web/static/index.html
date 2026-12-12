@@ -31,7 +31,12 @@
     .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}.pill{border:1px solid var(--line);border-radius:99px;color:var(--muted);padding:3px 10px;font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
     .pill.ok{border-color:#b4f05d55;color:var(--accent);background:#b4f05d14}
     .pill.warn{border-color:#ffd37a55;color:var(--warn);background:#ffd37a14}
+    .pill.watch{border-color:#7cc4ff55;color:#8fd3ff;background:#7cc4ff14}
     .pill.error{border-color:#ff8c8555;color:var(--bad);background:#ff8c8514}
+    .status-badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+    .error-dialog{width:min(680px,calc(100vw - 32px));max-height:85vh;overflow:auto}
+    .error-message-box{background:#111515;border:1px solid #ff8c8544;border-radius:10px;padding:12px 14px;color:var(--bad);margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+    .error-details-pre{background:#111515;border:1px solid var(--line);border-radius:10px;padding:12px 14px;font:12px/1.45 ui-monospace,monospace;color:var(--muted);max-height:260px;overflow:auto;margin:10px 0;white-space:pre-wrap}
     .track{display:grid;grid-template-columns:30px 1fr auto;gap:10px;align-items:center;border-bottom:1px solid var(--line);padding:9px 0}.track:last-child{border:0}
     .notice{padding:12px 14px;border-radius:9px;background:#242a29;color:var(--muted);overflow-wrap:anywhere;min-width:0;max-width:100%}.notice.warn{color:var(--warn)}.notice.error{color:var(--bad)}.notice.ok{color:var(--accent)}
     .job,.watch{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:13px 0;border-bottom:1px solid var(--line);align-items:start}.job:last-child,.watch:last-child{border:0}
@@ -379,6 +384,26 @@
   <p id="video-status" aria-live="polite"></p>
   <form method="dialog"><button>Close preview</button></form>
 </dialog>
+<dialog id="job-error-dialog" class="error-dialog" aria-labelledby="job-error-title">
+  <div class="row spread wrap">
+    <h2 id="job-error-title" style="margin:0">Download error details</h2>
+    <button id="job-error-close-top" type="button" class="button-small" aria-label="Close error details">Close</button>
+  </div>
+  <div id="job-error-subtitle" class="meta" style="margin-top:6px"></div>
+  <div id="job-error-meta" class="row wrap" style="margin-top:10px"></div>
+  <div id="job-error-message" class="error-message-box"></div>
+  <div id="job-error-stack-wrap" class="hidden">
+    <div class="meta"><strong>Technical details</strong></div>
+    <pre id="job-error-stack" class="error-details-pre"></pre>
+  </div>
+  <div class="row spread wrap" style="margin-top:14px">
+    <div class="row wrap">
+      <button id="job-error-copy" type="button" class="button-small">Copy error details</button>
+      <button id="job-error-retry" type="button" class="button-small hidden">Retry job</button>
+    </div>
+    <form method="dialog"><button type="submit">Close</button></form>
+  </div>
+</dialog>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"><span id="toast-text"></span><button id="toast-queue" type="button" class="button-small">View Queue</button></div>
 <script>
 const $ = id => document.getElementById(id);
@@ -395,10 +420,30 @@ let selectedMedia = null;
 let currentSettings = {};
 let lastProbeTrigger = null;
 let lastVideoTrigger = null;
+function extractErrorMessage(payload, fallback="Request failed") {
+  if (payload == null) return fallback;
+  if (typeof payload === "string") return payload.trim() || fallback;
+  if (payload instanceof Error) return extractErrorMessage(payload.message, fallback);
+  if (Array.isArray(payload)) {
+    const parts = payload.map(item => extractErrorMessage(item, "")).filter(Boolean);
+    return parts.length ? parts.join("; ") : fallback;
+  }
+  if (typeof payload === "object") {
+    if (payload.detail !== undefined) return extractErrorMessage(payload.detail, fallback);
+    if (typeof payload.msg === "string") {
+      const loc = Array.isArray(payload.loc) ? payload.loc.filter(x => x !== "body").join(".") : "";
+      return loc ? `${loc}: ${payload.msg}` : payload.msg;
+    }
+    if (payload.message !== undefined) return extractErrorMessage(payload.message, fallback);
+    if (payload.error !== undefined) return extractErrorMessage(payload.error, fallback);
+    try { return JSON.stringify(payload); } catch { return fallback; }
+  }
+  return String(payload) || fallback;
+}
 async function api(path, options={}) {
   const response = await fetch(path, {headers:{"Content-Type":"application/json",...(options.headers||{})}, ...options});
   const data = await response.json().catch(()=>({detail:response.statusText}));
-  if (!response.ok) throw new Error(data.detail || "Request failed");
+  if (!response.ok) throw new Error(extractErrorMessage(data, response.statusText || "Request failed"));
   return data;
 }
 function showPage(name){document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===name));document.querySelectorAll(".nav").forEach(x=>x.classList.toggle("active",x.dataset.page===name));if(name==="watchlists")refreshWatches();if(name==="queue")refreshJobs();if(name==="settings"){loadSettings();}}
@@ -411,7 +456,7 @@ async function directBrowserDownload(payload, button){
     const resp=await fetch("/api/direct-download",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
     if(!resp.ok){
       const data=await resp.json().catch(()=>({detail:resp.statusText}));
-      throw new Error(data.detail||data.message||"Direct download failed");
+      throw new Error(extractErrorMessage(data,"Direct download failed"));
     }
     const blob=await resp.blob();
     const disp=resp.headers.get("Content-Disposition")||"";
@@ -427,6 +472,124 @@ async function directBrowserDownload(payload, button){
     return {ok:false,error:e.message};
   }
 }
+const catalogStatus = {
+  downloadedTrackIds: new Set(),
+  downloadedKeys: new Set(),
+  downloadedUrls: new Set(),
+  watchlistedKeys: new Set(),
+  watchlistedUrls: new Set(),
+  watchlistedTrackIds: new Set(),
+};
+function normalizeCatalogUrl(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    const i = u.searchParams.get("i");
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/,"")}${i ? `?i=${i}` : ""}`;
+  } catch {
+    return raw.replace(/\/+$/,"");
+  }
+}
+function canonicalCatalogKey(itemOrUrl) {
+  if (!itemOrUrl) return null;
+  if (typeof itemOrUrl === "string") {
+    try {
+      const u = new URL(itemOrUrl);
+      const i = u.searchParams.get("i");
+      if (i) return `song:${i}`;
+      const segs = u.pathname.split("/").filter(Boolean);
+      for (let idx = 0; idx < segs.length; idx++) {
+        if (["album","playlist","song","music-video"].includes(segs[idx]) && idx + 1 < segs.length) {
+          return `${segs[idx]}:${segs[segs.length - 1]}`;
+        }
+      }
+    } catch {}
+    return null;
+  }
+  const t = itemOrUrl.type;
+  const id = itemOrUrl.id != null ? String(itemOrUrl.id) : "";
+  if (id) {
+    if (t === "songs") return `song:${id}`;
+    if (t === "albums") return `album:${id}`;
+    if (t === "playlists") return `playlist:${id}`;
+    if (t === "music-videos") return `music-video:${id}`;
+  }
+  return itemOrUrl.appleMusicUrl ? canonicalCatalogKey(itemOrUrl.appleMusicUrl) : null;
+}
+function getItemStatus(item) {
+  if (!item) return {downloaded: false, watchlisted: false};
+  const tid = item.track_id != null ? String(item.track_id) : (item.type === "songs" && item.id != null ? String(item.id) : null);
+  const key = canonicalCatalogKey(item);
+  const url = normalizeCatalogUrl(item.appleMusicUrl || item.url);
+  const downloaded = Boolean(
+    item.downloaded
+    || (tid && catalogStatus.downloadedTrackIds.has(tid))
+    || (key && catalogStatus.downloadedKeys.has(key))
+    || (url && catalogStatus.downloadedUrls.has(url))
+  );
+  const watchlisted = Boolean(
+    item.watchlisted
+    || (tid && catalogStatus.watchlistedTrackIds.has(tid))
+    || (key && catalogStatus.watchlistedKeys.has(key))
+    || (url && catalogStatus.watchlistedUrls.has(url))
+  );
+  return {downloaded, watchlisted};
+}
+function appendStatusBadges(container, item) {
+  const {downloaded, watchlisted} = getItemStatus(item);
+  const existing = container.querySelector(".status-badges");
+  if (!downloaded && !watchlisted) {
+    if (existing) existing.remove();
+    return;
+  }
+  const wrap = existing || el("div", undefined, "status-badges");
+  wrap.replaceChildren();
+  if (downloaded) {
+    const b = el("span", "✓ Downloaded", "pill ok");
+    b.dataset.statusBadge = "downloaded";
+    wrap.append(b);
+  }
+  if (watchlisted) {
+    const b = el("span", "★ Watchlisted", "pill watch");
+    b.dataset.statusBadge = "watchlisted";
+    wrap.append(b);
+  }
+  if (!existing) container.append(wrap);
+}
+function syncVisibleStatusBadges() {
+  for (const node of document.querySelectorAll("[data-status-item]")) {
+    try {
+      const item = JSON.parse(node.dataset.statusItem);
+      const target = node.querySelector("[data-status-host]") || node;
+      appendStatusBadges(target, item);
+      const wBtn = node.querySelector("[data-watch-btn]");
+      if (wBtn) {
+        const {watchlisted} = getItemStatus(item);
+        wBtn.textContent = watchlisted ? "✓ Watchlisted" : "+ Watchlist";
+        wBtn.disabled = watchlisted;
+      }
+    } catch {}
+  }
+  if (selectedMedia?.tracksLoaded) {
+    updateProbeMetaBar();
+  }
+  if ($("library")?.classList.contains("active") && libraryTracks.length) {
+    renderLibraryPage();
+  }
+}
+async function refreshCatalogStatus() {
+  try {
+    const s = await api("/api/catalog/status");
+    catalogStatus.downloadedTrackIds = new Set((s.downloaded_track_ids || []).map(String));
+    catalogStatus.downloadedKeys = new Set(s.downloaded_keys || []);
+    catalogStatus.downloadedUrls = new Set(s.downloaded_urls || []);
+    catalogStatus.watchlistedKeys = new Set(s.watchlisted_keys || []);
+    catalogStatus.watchlistedUrls = new Set(s.watchlisted_urls || []);
+    catalogStatus.watchlistedTrackIds = new Set((s.watchlisted_track_ids || []).map(String));
+    syncVisibleStatusBadges();
+  } catch {}
+}
 async function quickDownload(url, button, meta={}){
   const profileId=$("profile-select").value||null;
   const payload={url,quality:$("quality").value||"ALAC",profile_id:profileId,storefront:$("storefront").value||"us",title:meta.name||null,artist:meta.artist||null,artwork_url:meta.artworkUrl||null};
@@ -434,8 +597,8 @@ async function quickDownload(url, button, meta={}){
   const prev=button.textContent;button.disabled=true;button.textContent="Queueing…";
   try{
     await api("/api/download",{method:"POST",body:JSON.stringify(payload)});
-    button.textContent="✓ Queued";refreshJobs();showToast(`Queued "${meta.name||"download"}"`,true);
-  }catch(e){button.textContent=prev;button.disabled=false;showToast(`Download error: ${e.message}`);}
+    button.textContent="✓ Queued";refreshJobs();refreshCatalogStatus();showToast(`Queued "${meta.name||"download"}"`,true);
+  }catch(e){button.textContent=prev;button.disabled=false;showToast(`Download error: ${extractErrorMessage(e)}`);}
 }
 async function watchFromDiscover(item, button){
   const prev=button.textContent;button.disabled=true;button.textContent="Adding…";
@@ -443,11 +606,17 @@ async function watchFromDiscover(item, button){
     const profileId=$("profile-select")?.value||null;
     await api("/api/watches",{method:"POST",body:JSON.stringify({name:item.name||"Watchlist",url:item.appleMusicUrl,kind:"catalog",interval_minutes:15,quality:$("quality").value||"ALAC",profile_id:profileId})});
     button.textContent="✓ Watchlisted";
+    const key=canonicalCatalogKey(item);
+    if(key)catalogStatus.watchlistedKeys.add(key);
+    const norm=normalizeCatalogUrl(item.appleMusicUrl);
+    if(norm)catalogStatus.watchlistedUrls.add(norm);
+    syncVisibleStatusBadges();
     refreshWatches();
+    refreshCatalogStatus();
     showToast(`Added "${item.name||"item"}" to Watchlists.`);
   }catch(e){
     button.textContent=prev;button.disabled=false;
-    showToast(`Watchlist failed: ${e.message}`);
+    showToast(`Watchlist failed: ${extractErrorMessage(e)}`);
   }
 }
 async function loadSuggestions(){
@@ -465,14 +634,20 @@ async function loadSuggestions(){
       const grid=el("div",undefined,"cards");
       for(const item of groups[k].slice(0,6)){
         const card=el("article",undefined,"card"),head=el("div",undefined,"cardhead");
+        card.dataset.statusItem=JSON.stringify({id:item.id,type:item.type||k,appleMusicUrl:item.appleMusicUrl});
         if(item.artworkUrl){const img=el("img",undefined,"art");img.src=item.artworkUrl;img.alt="";head.append(img);}
-        const text=el("div");text.style.minWidth="0";text.append(el("div",item.name||"Untitled","title"),el("div",[item.artist,item.albumName].filter(Boolean).join(" · "),"meta"));head.append(text);card.append(head);
+        const text=el("div");text.style.minWidth="0";text.dataset.statusHost="1";text.append(el("div",item.name||"Untitled","title"),el("div",[item.artist,item.albumName].filter(Boolean).join(" · "),"meta"));
+        appendStatusBadges(text,{...item,type:item.type||k});
+        head.append(text);card.append(head);
         const actions=el("div",undefined,"actions");
         if(item.appleMusicUrl){
           const dl=el("button","⬇ Download","button-small icon-btn");dl.onclick=()=>quickDownload(item.appleMusicUrl,dl,item);actions.append(dl);
           const b=el("button",k==="songs"?"Inspect quality":"Review tracks","button-small");b.onclick=()=>probe(item.appleMusicUrl,item.name||"Apple Music item",b);actions.append(b);
           if(k==="playlists"||k==="albums"){
-            const w=el("button","+ Watchlist","button-small");w.onclick=()=>watchFromDiscover(item,w);actions.append(w);
+            const {watchlisted}=getItemStatus({...item,type:item.type||k});
+            const w=el("button",watchlisted?"✓ Watchlisted":"+ Watchlist","button-small");
+            w.dataset.watchBtn="1";w.disabled=watchlisted;
+            w.onclick=()=>watchFromDiscover(item,w);actions.append(w);
           }
         }
         card.append(actions);grid.append(card);
@@ -516,8 +691,11 @@ function renderCards(groups, canLoadMore=false){
     root.append(header);
     const grid=el("div",undefined,"cards");
     for(const item of (showAll?items:items.slice(0,8))){const card=el("article",undefined,"card"),head=el("div",undefined,"cardhead");
+      card.dataset.statusItem=JSON.stringify({id:item.id,type:item.type,appleMusicUrl:item.appleMusicUrl});
       if(item.artworkUrl){const image=el("img",undefined,"art");image.src=item.artworkUrl;image.alt="";head.append(image);}
-      const text=el("div");text.style.minWidth="0";text.append(el("div",item.name||"Untitled","title"),el("div",[item.artist,item.albumName].filter(Boolean).join(" · "),"meta"));head.append(text);card.append(head);
+      const text=el("div");text.style.minWidth="0";text.dataset.statusHost="1";text.append(el("div",item.name||"Untitled","title"),el("div",[item.artist,item.albumName].filter(Boolean).join(" · "),"meta"));
+      if(["songs","albums","playlists","music-videos"].includes(item.type))appendStatusBadges(text,item);
+      head.append(text);card.append(head);
       if(item.previewUrl&&item.type!=="music-videos"){const audio=el("audio");audio.controls=true;audio.controlsList="nodownload";audio.preload="none";audio.src=item.previewUrl;audio.setAttribute("aria-label",`Preview ${item.name}`);card.append(audio);}
       const actions=el("div",undefined,"actions");
       if(item.appleMusicUrl&&["songs","albums","playlists","music-videos"].includes(item.type)){
@@ -525,7 +703,9 @@ function renderCards(groups, canLoadMore=false){
         const inspectLabel=["albums","playlists"].includes(item.type)?"Review tracks":"Inspect quality";
         const b=el("button",inspectLabel,"button-small");b.onclick=()=>probe(item.appleMusicUrl,item.name||"Apple Music item",b);actions.append(b);
         if(["albums","playlists"].includes(item.type)){
-          const wBtn=el("button","+ Watchlist","button-small");
+          const {watchlisted}=getItemStatus(item);
+          const wBtn=el("button",watchlisted?"✓ Watchlisted":"+ Watchlist","button-small");
+          wBtn.dataset.watchBtn="1";wBtn.disabled=watchlisted;
           wBtn.onclick=()=>watchFromDiscover(item,wBtn);
           actions.append(wBtn);
         }
@@ -669,6 +849,9 @@ function updateProbeMetaBar(){
     el("span",`Selected: ${checked} of ${enabled.length}`,"pill ok")
   ];
   if(profLabel)pills.splice(1,0,el("span",`Profile: ${profLabel}`,"pill"));
+  const parentStatus=getItemStatus({appleMusicUrl:selectedMedia.url});
+  if(parentStatus.downloaded)pills.push(el("span","✓ Downloaded","pill ok"));
+  if(parentStatus.watchlisted)pills.push(el("span","★ Watchlisted","pill watch"));
   bar.replaceChildren(...pills);
   if(unavailable>0)bar.append(el("span",`${unavailable} unavailable`,"pill warn"));
   bar.classList.remove("hidden");
@@ -689,7 +872,7 @@ async function probe(url,title,trigger=document.activeElement){
   const pending={url,tracksLoaded:false,unavailableCount:0};selectedMedia=pending;
   try{
     const resp=await fetch("/api/probe/stream",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url})});
-    if(!resp.ok){const err=await resp.json().catch(()=>({detail:resp.statusText}));throw new Error(err.detail||"Probe failed");}
+    if(!resp.ok){const err=await resp.json().catch(()=>({detail:resp.statusText}));throw new Error(extractErrorMessage(err,"Probe failed"));}
     const reader=resp.body.getReader(),decoder=new TextDecoder();
     let buffer="",data=null;
     while(true){
@@ -719,7 +902,12 @@ async function probe(url,title,trigger=document.activeElement){
       const raw=entry.trackData||entry, attrs=raw.attributes||{}, line=el("div",undefined,"probe-track"),top=el("div",undefined,"probe-track-top"),check=el("input");
       check.type="checkbox";check.checked=Boolean(raw.id);check.disabled=!raw.id;check.value=String(raw.id||"");
       check.setAttribute("aria-label",`Select ${attrs.name||raw.id||"track"}`);check.onchange=updateSelection;
-      const name=el("div");name.append(el("div",attrs.name||raw.id||"Unavailable track","title"),el("div",[attrs.artistName,attrs.albumName].filter(Boolean).join(" · "),"meta"));
+      const name=el("div");name.dataset.statusHost="1";name.append(el("div",attrs.name||raw.id||"Unavailable track","title"),el("div",[attrs.artistName,attrs.albumName].filter(Boolean).join(" · "),"meta"));
+      if(raw.id){
+        const trackItem={id:String(raw.id),type:raw.type||"songs",appleMusicUrl:attrs.url||null};
+        line.dataset.statusItem=JSON.stringify(trackItem);
+        appendStatusBadges(name,trackItem);
+      }
       const qList=(entry.availableQualities||[]).map(q=>q.quality||q.codec||q.label).filter(Boolean);
       const right=el("div",undefined,"row");
       if(raw.id){
@@ -727,7 +915,7 @@ async function probe(url,title,trigger=document.activeElement){
         dl.onclick=async()=>{
           const payload={url,quality:$("quality").value||"ALAC",profile_id:$("profile-select").value||null,track_ids:[String(raw.id)],storefront:$("storefront").value||"us",title:attrs.name||null,artist:attrs.artistName||null};
           if($("download-mode").value==="browser"){showToast("Downloading track to browser…");return directBrowserDownload(payload,dl);}
-          dl.disabled=true;try{await api("/api/download",{method:"POST",body:JSON.stringify(payload)});dl.textContent="✓";refreshJobs();showToast(`Queued "${attrs.name||raw.id}"`,true);}catch(err){dl.disabled=false;showToast(err.message);}
+          dl.disabled=true;try{await api("/api/download",{method:"POST",body:JSON.stringify(payload)});dl.textContent="✓";refreshJobs();refreshCatalogStatus();showToast(`Queued "${attrs.name||raw.id}"`,true);}catch(err){dl.disabled=false;showToast(extractErrorMessage(err));}
         };
         right.append(dl);
       }else{
@@ -780,7 +968,7 @@ $("batch-queue-btn").onclick=async()=>{
       wrap.append(ul);nodes.push(wrap);
     }
     resBox.replaceChildren(...nodes);resBox.classList.remove("hidden");
-    if(q.length){refreshJobs();showToast(`Queued ${q.length} item(s) from batch.`,true);}
+    if(q.length){refreshJobs();refreshCatalogStatus();showToast(`Queued ${q.length} item(s) from batch.`,true);}
   }catch(e){
     status.textContent=`Batch error: ${e.message}`;
   }finally{
@@ -836,7 +1024,7 @@ function renderWatchesList(){
       finally{histBtn.disabled=false;}
     };
     const pause=el("button",watch.enabled?"Pause":"Resume","button-small");pause.onclick=()=>watchAction(watch.id,{enabled:!watch.enabled});
-    const rem=el("button","Remove","button-small");rem.onclick=async()=>{if(!confirm(`Stop watching "${watch.name||watch.url}"? Local files in /music will not be deleted.`))return;try{await api(`/api/watches/${watch.id}`,{method:"DELETE"});openWatchHistory.delete(watch.id);watchRunsCache.delete(watch.id);watchPreviewCache.delete(watch.id);await refreshWatches();showToast("Playlist removed from watchlists.");}catch(e){alert(e.message);}};
+    const rem=el("button","Remove","button-small");rem.onclick=async()=>{if(!confirm(`Stop watching "${watch.name||watch.url}"? Local files in /music will not be deleted.`))return;try{await api(`/api/watches/${watch.id}`,{method:"DELETE"});openWatchHistory.delete(watch.id);watchRunsCache.delete(watch.id);watchPreviewCache.delete(watch.id);await refreshWatches();refreshCatalogStatus();showToast("Playlist removed from watchlists.");}catch(e){alert(extractErrorMessage(e));}};
     controls.append(check,previewBtn,fill,histBtn,pause,rem);
     row.append(info,controls);
     const previewData=watchPreviewCache.get(watch.id);
@@ -889,7 +1077,7 @@ function renderWatchesList(){
   }
 }
 $("watch-url").onkeydown=e=>{if(e.key==="Enter")$("add-watch").click();};
-$("add-watch").onclick=async()=>{try{await api("/api/watches",{method:"POST",body:JSON.stringify({url:$("watch-url").value,kind:$("watch-kind").value,profile_id:$("watch-profile").value||null})});$("watch-url").value="";await refreshWatches();}catch(e){alert(e.message);}};
+$("add-watch").onclick=async()=>{try{await api("/api/watches",{method:"POST",body:JSON.stringify({url:$("watch-url").value,kind:$("watch-kind").value,profile_id:$("watch-profile").value||null})});$("watch-url").value="";await refreshWatches();refreshCatalogStatus();}catch(e){alert(extractErrorMessage(e));}};
 async function refreshWatches(){
   try{
     const {watches}=await api("/api/watches");
@@ -917,6 +1105,7 @@ $("download-selected").onclick=async()=>{
     await api("/api/download",{method:"POST",body:JSON.stringify(payload)});
     $("queue-message").textContent="Added to the persistent download queue.";
     refreshJobs();
+    refreshCatalogStatus();
   }catch(e){$("queue-message").textContent=e.message;}
 };
 const outputFields={
@@ -1291,6 +1480,77 @@ function updateBatchButtons(){
   $("queue-batch-retry").disabled=!selJobs.some(j=>["failed","skipped","cancelled"].includes(j.state));
   $("queue-batch-delete").disabled=!selJobs.some(j=>j.state!=="running");
 }
+let lastErrorTrigger=null,activeErrorModalJob=null;
+function formatJobErrorDetailsText(job){
+  const d=job.error_details||{};
+  const req=job.request||{};
+  const lines=[
+    `Title: ${readableJobTitle(req,job.progress,job.track_id)}`,
+    req.artist?`Artist: ${req.artist}`:null,
+    req.url?`URL: ${req.url}`:null,
+    `State: ${job.state}`,
+    `Attempt: ${d.attempt??job.attempts??0} / ${job.max_attempts||currentSettings["queue-max-attempts"]||3}`,
+    d.code?`Code: ${d.code}`:null,
+    d.stage?`Stage: ${d.stage}`:null,
+    d.type?`Type: ${d.type}`:null,
+    d.retryable!==undefined?`Retryable: ${d.retryable?"yes":"no"}`:null,
+    d.timestamp?`Time: ${new Date(d.timestamp*1000).toLocaleString()}`:(job.updated?`Time: ${new Date(job.updated*1000).toLocaleString()}`:null),
+    "",
+    `Message: ${d.message||job.error||"Unknown error"}`,
+    d.raw_message&&d.raw_message!==(d.message||job.error)?`Raw error: ${d.raw_message}`:null,
+    d.details?`\nDetails:\n${d.details}`:null,
+  ].filter(x=>x!==null);
+  return lines.join("\n");
+}
+function openJobErrorModal(job, trigger=document.activeElement){
+  lastErrorTrigger=trigger;
+  activeErrorModalJob=job;
+  const dialog=$("job-error-dialog");
+  const d=job.error_details||{};
+  const req=job.request||{};
+  $("job-error-title").textContent=readableJobTitle(req,job.progress,job.track_id);
+  $("job-error-subtitle").textContent=[req.artist,job.track_id?`Track ${job.track_id}`:null,req.url].filter(Boolean).join(" · ");
+  const meta=$("job-error-meta");
+  const maxAttempts=job.max_attempts||currentSettings["queue-max-attempts"]||3;
+  const pills=[
+    el("span",job.state,job.state==="failed"?"pill error":job.state==="skipped"?"pill warn":"pill"),
+    el("span",`Attempt ${d.attempt??job.attempts??0} / ${maxAttempts}`,"pill"),
+  ];
+  if(d.code)pills.push(el("span",`Code: ${d.code}`,"pill"));
+  if(d.stage)pills.push(el("span",`Stage: ${d.stage}`,"pill"));
+  if(d.type)pills.push(el("span",d.type,"pill"));
+  if(d.retryable!==undefined)pills.push(el("span",d.retryable?"Retryable":"Non-retryable",d.retryable?"pill warn":"pill"));
+  const ts=d.timestamp||job.updated;
+  if(ts)pills.push(el("span",new Date(ts*1000).toLocaleString(),"pill"));
+  meta.replaceChildren(...pills);
+  $("job-error-message").textContent=d.message||job.error||"No error message recorded.";
+  const stackText=[d.raw_message&&d.raw_message!==(d.message||job.error)?`Raw error: ${d.raw_message}`:null,d.details].filter(Boolean).join("\n\n");
+  $("job-error-stack").textContent=stackText;
+  $("job-error-stack-wrap").classList.toggle("hidden",!stackText);
+  const retryBtn=$("job-error-retry");
+  const canRetry=["failed","skipped","cancelled"].includes(job.state);
+  retryBtn.classList.toggle("hidden",!canRetry);
+  retryBtn.disabled=false;
+  dialog.showModal();
+}
+$("job-error-close-top").onclick=()=>$("job-error-dialog").close();
+$("job-error-dialog").onclose=()=>{if(lastErrorTrigger&&typeof lastErrorTrigger.focus==="function"){lastErrorTrigger.focus({preventScroll:true});lastErrorTrigger=null;}};
+$("job-error-copy").onclick=async()=>{
+  if(!activeErrorModalJob)return;
+  const text=formatJobErrorDetailsText(activeErrorModalJob);
+  try{await navigator.clipboard.writeText(text);showToast("Copied error details to clipboard.");}
+  catch{showToast("Could not copy to clipboard.");}
+};
+$("job-error-retry").onclick=async()=>{
+  if(!activeErrorModalJob)return;
+  const btn=$("job-error-retry");btn.disabled=true;
+  try{
+    await api(`/api/jobs/${activeErrorModalJob.id}/retry`,{method:"POST"});
+    $("job-error-dialog").close();
+    refreshJobs();
+    showToast("Re-queued job for download.");
+  }catch(e){btn.disabled=false;showToast(extractErrorMessage(e));}
+};
 function renderJobRow(job){
   const row=el("div",undefined,"job"),selWrap=el("div",undefined,"job-select-wrap"),left=el("div",undefined,"cardhead grow"),info=el("div",undefined,"grow"),request=job.request||{},p=job.progress;
   const title=readableJobTitle(request,p,job.track_id);
@@ -1310,8 +1570,8 @@ function renderJobRow(job){
   const retryBase=currentSettings["queue-retry-interval"]||60;
   const retryMult=currentSettings["queue-retry-multiplier"]||2;
   const attemptText=`${job.state} · attempt ${job.attempts} / ${maxAttempts}`;
-  const subParts=[request.artist,attemptText];
-  if(job.error)subParts.push(job.error);
+  const errSummary=job.error?(job.error.length>120?`${job.error.slice(0,117)}…`:job.error):"";
+  const subParts=[request.artist,attemptText,errSummary];
   const metaEl=el("div",subParts.filter(Boolean).join(" · "),"meta");
   if(waiting&&retryTimestamp(job)>0){
     const cd=el("span",` · ${formatCountdown(retryTimestamp(job))} (x${retryMult} / ${retryBase}s)`);
@@ -1330,16 +1590,22 @@ function renderJobRow(job){
   }
   left.append(info);selWrap.append(chk,left);row.append(selWrap);
   const btns=el("div",undefined,"row wrap");
+  if(job.error||job.error_details){
+    const viewErr=el("button","View error","button-small");
+    viewErr.dataset.jobId=String(job.id);viewErr.dataset.role="view-error";
+    viewErr.onclick=()=>openJobErrorModal(job,viewErr);
+    btns.append(viewErr);
+  }
   if(["pending","running","retry_waiting"].includes(job.state)){
     const cancel=el("button","Cancel","button-small");
     cancel.dataset.jobId=String(job.id);cancel.dataset.role="cancel";
-    cancel.onclick=()=>api(`/api/jobs/${job.id}/cancel`,{method:"POST"}).then(refreshJobs).catch(e=>showToast(e.message));
+    cancel.onclick=()=>api(`/api/jobs/${job.id}/cancel`,{method:"POST"}).then(refreshJobs).catch(e=>showToast(extractErrorMessage(e)));
     btns.append(cancel);
   }
   if(["failed","skipped","cancelled"].includes(job.state)){
     const retry=el("button","Retry","button-small");
     retry.dataset.jobId=String(job.id);retry.dataset.role="retry";
-    retry.onclick=()=>api(`/api/jobs/${job.id}/retry`,{method:"POST"}).then(()=>{refreshJobs();showToast("Re-queued job for download.");}).catch(e=>showToast(e.message));
+    retry.onclick=()=>api(`/api/jobs/${job.id}/retry`,{method:"POST"}).then(()=>{refreshJobs();showToast("Re-queued job for download.");}).catch(e=>showToast(extractErrorMessage(e)));
     btns.append(retry);
   }
   if(btns.childElementCount)row.append(btns);
@@ -1408,29 +1674,41 @@ $("queue-next").onclick=()=>{queuePage++;refreshJobs(true);};
 $("queue-select-all").onclick=()=>{const visible=cachedJobs.filter(j=>jobMatchesQuery(j,queueQuery));for(const j of visible)selectedJobIds.add(j.id);refreshJobs(true);};
 $("queue-select-errors").onclick=()=>{selectedJobIds.clear();for(const j of cachedJobs){if(["failed","skipped","cancelled"].includes(j.state)&&jobMatchesQuery(j,queueQuery))selectedJobIds.add(j.id);}refreshJobs(true);};
 $("queue-clear-sel").onclick=()=>{selectedJobIds.clear();refreshJobs(true);};
+async function postJobBatch(path, ids){
+  let updated=0;
+  for(let i=0;i<ids.length;i+=500){
+    const res=await api(path,{method:"POST",body:JSON.stringify({job_ids:ids.slice(i,i+500)})});
+    updated+=Number(res?.updated??0);
+  }
+  return updated;
+}
 $("queue-batch-delete").onclick=async()=>{
   const ids=cachedJobs.filter(j=>selectedJobIds.has(j.id)&&j.state!=="running").map(j=>j.id);
   if(!ids.length)return;
-  try{await api("/api/jobs/batch-delete",{method:"POST",body:JSON.stringify({job_ids:ids})});for(const id of ids)selectedJobIds.delete(id);showToast(`Deleted ${ids.length} job(s).`);refreshJobs(true);}
-  catch(e){showToast(`Batch delete failed: ${e.message}`);}
+  try{const updated=await postJobBatch("/api/jobs/batch-delete",ids);for(const id of ids)selectedJobIds.delete(id);showToast(`Deleted ${updated||ids.length} job(s).`);refreshJobs(true);}
+  catch(e){showToast(`Batch delete failed: ${extractErrorMessage(e)}`);}
 };
 $("queue-batch-cancel").onclick=async()=>{
   const ids=cachedJobs.filter(j=>selectedJobIds.has(j.id)&&["pending","running","retry_waiting"].includes(j.state)).map(j=>j.id);
   if(!ids.length)return;
-  try{await api("/api/jobs/batch-cancel",{method:"POST",body:JSON.stringify({job_ids:ids})});showToast(`Cancelled ${ids.length} job(s).`);refreshJobs();}
-  catch(e){showToast(`Batch cancel failed: ${e.message}`);}
+  try{const updated=await postJobBatch("/api/jobs/batch-cancel",ids);showToast(`Cancelled ${updated||ids.length} job(s).`);refreshJobs();}
+  catch(e){showToast(`Batch cancel failed: ${extractErrorMessage(e)}`);}
 };
 $("queue-batch-retry").onclick=async()=>{
   const ids=cachedJobs.filter(j=>selectedJobIds.has(j.id)&&["failed","skipped","cancelled"].includes(j.state)).map(j=>j.id);
   if(!ids.length)return;
-  try{await api("/api/jobs/batch-retry",{method:"POST",body:JSON.stringify({job_ids:ids})});showToast(`Re-queued ${ids.length} job(s).`);refreshJobs();}
-  catch(e){showToast(`Batch retry failed: ${e.message}`);}
+  try{const updated=await postJobBatch("/api/jobs/batch-retry",ids);showToast(`Re-queued ${updated} job(s).`);refreshJobs();}
+  catch(e){showToast(`Batch retry failed: ${extractErrorMessage(e)}`);}
 };
 $("refresh-queue").onclick=()=>refreshJobs(true);
+let lastCompletedCount=-1;
 async function refreshJobs(forceRender=false){
   try{
     const {jobs}=await api("/api/jobs?limit=0");
     cachedJobs=jobs;
+    const completeCount=jobs.filter(j=>j.state==="complete").length;
+    if(lastCompletedCount>=0&&completeCount!==lastCompletedCount)refreshCatalogStatus();
+    lastCompletedCount=completeCount;
     const validIds=new Set(jobs.map(j=>j.id));
     for(const id of [...selectedJobIds])if(!validIds.has(id))selectedJobIds.delete(id);
     const activeCount=jobs.filter(j=>["pending","running","retry_waiting"].includes(j.state)).length;
@@ -1548,7 +1826,9 @@ function renderLibraryPage(){
     thumb.alt=`Artwork for ${track.title}`;thumb.loading="lazy";
     thumb.onerror=()=>thumb.style.visibility="hidden";thumb.src=`/api/library/artwork?filepath=${encodeURIComponent(track.filepath)}`;
     const status=el("div",track.has_lyrics?"Lyrics present":"","meta");
+    info.dataset.statusHost="1";
     info.append(el("div",track.title,"title"),el("div",`${track.artist} · ${track.album}`,"meta"),status);
+    appendStatusBadges(info,{track_id:track.track_id,type:"songs",downloaded:true});
     const acts=el("div",undefined,"row wrap lib-actions");
     const play=el("button","▶","button-small");play.title=`Play ${track.title}`;
     play.onclick=()=>{$("library-now-playing").textContent=`${track.title} — ${track.artist}`;$("library-audio").src=`/api/library/file?filepath=${encodeURIComponent(track.filepath)}`;$("library-player-bar").classList.remove("hidden");$("library-audio").play().catch(()=>{});};
@@ -1585,6 +1865,7 @@ $("scan-library").onclick=async()=>{
     const {tracks}=await api("/api/library");
     libraryTracks=tracks;libraryPage=1;$("batch-lyrics-status").textContent="";
     renderLibraryPage();
+    refreshCatalogStatus();
   }catch(e){
     errEl.textContent=`Library scan failed: ${e.message}`;
     errEl.classList.remove("hidden");
@@ -1670,7 +1951,7 @@ $("apple-2fa-form").onsubmit=async e=>{
 };
 async function refreshHealth(){try{const h=await api("/api/health");const text=h.music_mount_available?"/music ready":"/music unavailable";const cls=h.music_mount_available?"pill ok":"pill error";$("mount-status").textContent=text;$("mount-status").className=cls;if($("readiness-mount")){$("readiness-mount").textContent=text;$("readiness-mount").className=cls;}}catch(e){$("mount-status").textContent=e.message;}}
 $("favorite-status").textContent="Favorite Songs remains unavailable unless Apple exposes a verifiable account resource; title matching is intentionally not used.";
-refreshHealth();loadSettings().then(refreshWrapperAuth);loadFavorites();loadProfiles();refreshJobs();loadSuggestions();setInterval(()=>{refreshHealth();refreshWrapperAuth();refreshJobs();if($("watchlists").classList.contains("active"))refreshWatches();},3000);
+refreshHealth();loadSettings().then(refreshWrapperAuth);loadFavorites();loadProfiles();refreshJobs();loadSuggestions();refreshCatalogStatus();setInterval(()=>{refreshHealth();refreshWrapperAuth();refreshJobs();if($("watchlists").classList.contains("active"))refreshWatches();},3000);
 </script>
 </body>
 </html>

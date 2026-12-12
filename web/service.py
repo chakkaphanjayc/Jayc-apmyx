@@ -10,6 +10,7 @@ import re
 import tempfile
 import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -321,24 +322,24 @@ class WebService:
                 self._wake.clear()
 
     @staticmethod
-    def _friendly_error(exc):
+    def _friendly_error(exc, truncate=True):
         text = str(exc)
         if any(token in text.lower() for token in ("logged out", "not authenticated", "401", "403")):
-            return f"Authentication required: {text}"
-        return text[:1000]
+            text = f"Authentication required: {text}"
+        return text[:1000] if truncate else text
 
     def _run_job(self, job):
         try:
             check_music_dir()
         except OSError as exc:
-            self._fail(job, BackendError("music_unavailable", str(exc), True))
+            self._fail(job, BackendError("music_unavailable", str(exc), True), stage="preflight")
             return
         if self.bridge_runner:
             try:
                 result = self.bridge_runner(job["request"])
                 self._complete(job, result)
             except Exception as exc:
-                self._fail(job, exc)
+                self._fail(job, exc, stage="download")
             return
 
         request = job["request"]
@@ -350,6 +351,7 @@ class WebService:
             quality=request.get("quality", "ALAC"),
             **({"track_ids": request["track_ids"]} if "track_ids" in request else {}),
         )
+        last_stage = "download"
         try:
             with tempfile.TemporaryDirectory(prefix="apmyx-watch-") as scratch:
                 process = start_process(bridge_request, scratch)
@@ -363,12 +365,14 @@ class WebService:
                 finally:
                     with self._active_lock:
                         self._active.pop(job["id"], None)
-                        self._progress.pop(job["id"], None)
+                        prog = self._progress.pop(job["id"], None)
+                        if isinstance(prog, dict) and prog.get("phase"):
+                            last_stage = str(prog["phase"])
             if self.store.job_state(job["id"]) == "cancelled":
                 return
             self._complete(job, result)
         except Exception as exc:
-            self._fail(job, exc)
+            self._fail(job, exc, stage=last_stage)
 
     def _complete(self, job, result):
         artifacts = result.get("artifacts", []) if isinstance(result, dict) else []
@@ -384,10 +388,21 @@ class WebService:
             for path in published
         )
         if not verified:
+            msg = "The bridge did not report a published audio file that could be verified."
             self.store.finish_job(
                 job["id"],
                 False,
-                "The bridge did not report a published audio file that could be verified.",
+                msg,
+                error_details={
+                    "message": msg,
+                    "code": "verification_failed",
+                    "type": "VerificationError",
+                    "stage": "verification",
+                    "retryable": False,
+                    "attempt": job.get("attempts"),
+                    "timestamp": time.time(),
+                    "details": f"Reported artifacts: {published!r}",
+                },
             )
             return
         self.store.finish_job(job["id"], True)
@@ -413,15 +428,42 @@ class WebService:
             )
         )
 
-    def _fail(self, job, exc):
+    def _fail(self, job, exc, stage=None):
         if self.store.job_state(job["id"]) == "cancelled":
             return
+        full_msg = self._friendly_error(exc, truncate=False)
+        raw_msg = str(exc)
+        code = getattr(exc, "code", None)
+        exc_type = type(exc).__name__
+        tb_text = None
+        if not isinstance(exc, BackendError):
+            formatted = traceback.format_exc()
+            if formatted and formatted.strip() != "NoneType: None":
+                tb_text = formatted.strip()
+        extra_details = getattr(exc, "details", None) or tb_text
+        base_details = {
+            "message": full_msg,
+            "raw_message": raw_msg if raw_msg != full_msg else None,
+            "code": code,
+            "type": exc_type,
+            "stage": stage or "download",
+            "attempt": job.get("attempts"),
+            "timestamp": time.time(),
+            "details": extra_details,
+        }
         if self._is_missing_or_not_found(exc):
+            base_details["retryable"] = False
             self.store.finish_job(
-                job["id"], False, self._friendly_error(exc), retryable=False, skipped=True
+                job["id"],
+                False,
+                self._friendly_error(exc),
+                retryable=False,
+                skipped=True,
+                error_details=base_details,
             )
             return
         retryable = isinstance(exc, BackendError) and exc.retryable
+        base_details["retryable"] = bool(retryable)
         cfg = load_settings()
         self.store.finish_job(
             job["id"],
@@ -431,6 +473,7 @@ class WebService:
             max_attempts=cfg.get("queue-max-attempts", 3),
             retry_delay=cfg.get("queue-retry-interval", 60),
             retry_multiplier=cfg.get("queue-retry-multiplier", 2),
+            error_details=base_details,
         )
 
     def cancel(self, job_id):

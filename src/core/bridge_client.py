@@ -41,6 +41,7 @@ def request_for(operation, url="", settings=None, **data):
 
 
 def start_process(request, scratch):
+    dl_conns = (request.get("settings") or {}).get("download-connections", 4)
     process = subprocess.Popen(
         command(),
         stdin=subprocess.PIPE,
@@ -52,6 +53,7 @@ def start_process(request, scratch):
         env={
             **os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
             "APMYX_PROGRESS_INTERVAL_MS": str(int(PROGRESS_INTERVAL * 1000)),
+            "APMYX_DOWNLOAD_CONNECTIONS": str(max(1, min(16, int(dl_conns or 4)))),
         },
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )

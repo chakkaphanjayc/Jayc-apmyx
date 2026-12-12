@@ -121,17 +121,140 @@ class WebAPI:
            before_sleep=before_sleep_log(it(GlobalLogger).logger, "WARNING"))
     async def _download_song_internal(self, url: str) -> bytes:
         result = BytesIO()
-        timeout = httpx.Timeout(15.0, read=60.0, connect=15.0, pool=20.0)
-        async with httpx.AsyncClient(transport=AsyncCustomHost(NameSolver()), timeout=timeout) as client:
-            async with client.stream('GET', url) as response:
-                total = int(response.headers.get("Content-Length") if response.headers.get("Content-Length")
-                            else response.headers.get("X-Apple-MS-Content-Length"))
-                async for chunk in response.aiter_bytes():
-                    it(Measurer).record_download(len(chunk))
-                    result.write(chunk)
-            if len(result.getvalue()) != total:
-                raise httpx.HTTPError
-            return result.getvalue()
+        client = self._get_download_client()
+        async with client.stream('GET', url) as response:
+            response.raise_for_status()
+            total_hdr = response.headers.get("Content-Length") or response.headers.get("X-Apple-MS-Content-Length")
+            total = int(total_hdr) if total_hdr and str(total_hdr).isdigit() else None
+            async for chunk in response.aiter_bytes(262144):
+                it(Measurer).record_download(len(chunk))
+                result.write(chunk)
+        data = result.getvalue()
+        if total is not None and len(data) != total:
+            raise httpx.HTTPError(f"Incomplete download: expected {total} bytes, got {len(data)}")
+        return data
+
+    async def download_bytes_segmented(
+        self,
+        url: str,
+        *,
+        range_start: int | None = None,
+        range_length: int | None = None,
+        max_connections: int | None = None,
+        min_split_size: int = 1024 * 1024,
+        on_progress: Optional[Callable[[int, int | None, float, int], None]] = None,
+    ) -> bytes:
+        """Download a media payload into memory using IDM-style dynamic range splitting.
+
+        Falls back cleanly to single-stream ``stream_song`` when Range is not
+        supported or payload size is below ``min_split_size``.
+        """
+        import os
+        try:
+            from backend.shared.downloader import (
+                AdaptiveConcurrency,
+                SegmentScheduler,
+                ThroughputMeter,
+                probe_range_support,
+            )
+        except ImportError:
+            from shared.downloader import (
+                AdaptiveConcurrency,
+                SegmentScheduler,
+                ThroughputMeter,
+                probe_range_support,
+            )
+
+        conns = max_connections or max(1, min(16, int(os.environ.get("APMYX_DOWNLOAD_CONNECTIONS", "4"))))
+        client = self._get_download_client()
+        base_offset = int(range_start) if range_start is not None else 0
+
+        if range_start is not None and range_length is not None:
+            total_length = int(range_length)
+            accepts_ranges = True
+        else:
+            total_length, accepts_ranges = await probe_range_support(client, url)
+
+        if not accepts_ranges or not total_length or total_length < min_split_size or conns <= 1:
+            headers = {}
+            if range_start is not None and range_length is not None:
+                headers["Range"] = f"bytes={range_start}-{range_start + range_length - 1}"
+            buf = bytearray()
+            meter = ThroughputMeter()
+            async for chunk in self.stream_song(url, extra_headers=headers):
+                buf.extend(chunk)
+                meter.record(len(chunk))
+                if on_progress:
+                    on_progress(len(buf), total_length, meter.speed_bps(), 1)
+            return bytes(buf)
+
+        scheduler = SegmentScheduler(
+            total_length=total_length,
+            max_connections=conns,
+            min_split_size=min_split_size,
+            base_offset=base_offset,
+        )
+        output = bytearray(total_length)
+        meter = ThroughputMeter()
+        aimd = AdaptiveConcurrency(initial=min(conns, max(1, len(scheduler.segments))), max_limit=conns)
+        downloaded = 0
+        active_workers = 0
+
+        async def _worker(worker_id: int) -> None:
+            nonlocal downloaded, active_workers
+            while True:
+                if worker_id >= aimd.limit and worker_id > 0:
+                    await asyncio.sleep(0.1)
+                    if scheduler.is_complete():
+                        return
+                    continue
+                seg = scheduler.claim_or_steal(worker_id)
+                if seg is None:
+                    return
+                active_workers += 1
+                attempts = 0
+                try:
+                    while not seg.done and seg.remaining > 0:
+                        req_headers = {"Range": f"bytes={seg.cursor}-{seg.end}"}
+                        try:
+                            async with client.stream("GET", url, headers=req_headers) as resp:
+                                if resp.status_code in (429, 503):
+                                    _, delay = aimd.record_throttle()
+                                    attempts += 1
+                                    if attempts > 4:
+                                        resp.raise_for_status()
+                                    await asyncio.sleep(delay)
+                                    continue
+                                resp.raise_for_status()
+                                async for chunk in resp.aiter_bytes(262144):
+                                    if seg.done or seg.remaining <= 0:
+                                        break
+                                    accepted = scheduler.advance(seg, len(chunk))
+                                    if accepted <= 0:
+                                        break
+                                    rel_offset = (seg.cursor - accepted) - base_offset
+                                    output[rel_offset:rel_offset + accepted] = chunk[:accepted]
+                                    it(Measurer).record_download(accepted)
+                                    meter.record(accepted)
+                                    downloaded += accepted
+                                    if on_progress:
+                                        on_progress(downloaded, total_length, meter.speed_bps(), active_workers)
+                                    if seg.done:
+                                        break
+                            aimd.record_success()
+                        except Exception:
+                            attempts += 1
+                            if attempts > 4:
+                                raise
+                            _, delay = aimd.record_throttle()
+                            await asyncio.sleep(delay)
+                finally:
+                    active_workers = max(0, active_workers - 1)
+                    scheduler.release(seg, completed=seg.remaining == 0)
+
+        async with self.download_lock:
+            await asyncio.gather(*(_worker(i) for i in range(conns)))
+        return bytes(output)
 
     async def download_song(self, url: str) -> bytes:
         async with self.download_lock:

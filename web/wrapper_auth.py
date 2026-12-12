@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import re
 import socket
@@ -11,6 +12,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+LOGGER = logging.getLogger("apmyx.wrapper")
 ROOT = Path(__file__).resolve().parents[1]
 SETUP_QEMU_PATH = ROOT / "scripts" / "wrappers" / "setup_qemu.py"
 
@@ -54,6 +56,40 @@ class WrapperAuthManager:
         self._code_event = threading.Event()
         self._pending_code: str | None = None
         self._busy = False
+        self._process = None
+        self._was_ready = False
+        self._last_authenticated = False
+        self._consecutive_probe_failures = 0
+        self._max_transient_probe_failures = 4
+
+    def _reap_process(self) -> int | None:
+        proc = self._process
+        if proc is None:
+            return None
+        code = proc.poll()
+        if code is not None:
+            self._process = None
+            return code
+        return None
+
+    def _tail_runtime_logs(self, sq, limit: int = 5) -> list[str]:
+        runtime = getattr(sq, "RUNTIME", None)
+        if runtime is None:
+            return []
+        lines: list[str] = []
+        for name in ("service-error.log", "service-output.log"):
+            path = Path(runtime) / name
+            if not path.is_file():
+                continue
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for item in raw[-limit:]:
+                cleaned = _sanitize_line(item)
+                if cleaned:
+                    lines.append(f"[{name}] {cleaned}")
+        return lines[-limit:]
 
     def _set(self, state: str, message: str, *, warning: str | None = None, error: str | None = None):
         with self._lock:
@@ -103,6 +139,7 @@ class WrapperAuthManager:
             )
         try:
             sq = _load_setup_qemu()
+            exit_code = self._reap_process()
             ready, authenticated = sq.wrapper_status(self.http_port)
         except Exception as exc:
             return self._snapshot(
@@ -118,6 +155,10 @@ class WrapperAuthManager:
             else None
         )
         if ready and authenticated:
+            with self._lock:
+                self._was_ready = True
+                self._last_authenticated = True
+                self._consecutive_probe_failures = 0
             return self._snapshot(
                 "ready",
                 f"Wrapper Lite is running and signed in on 127.0.0.1:{self.http_port}.",
@@ -127,12 +168,72 @@ class WrapperAuthManager:
                 error="",
             )
         if ready:
+            with self._lock:
+                self._was_ready = True
+                self._last_authenticated = False
+                self._consecutive_probe_failures = 0
             return self._snapshot(
                 "needs_login",
                 "Wrapper Lite is running. Sign in with your Apple ID below.",
                 authenticated=False,
                 running=True,
                 warning=accel_warn,
+            )
+        proc_state = None
+        try:
+            proc_state = sq.running_process()
+        except Exception as exc:
+            LOGGER.warning("Wrapper Lite process check failed: %s", exc)
+        if proc_state:
+            with self._lock:
+                self._consecutive_probe_failures += 1
+                failures = self._consecutive_probe_failures
+                was_ready = self._was_ready
+                last_auth = self._last_authenticated
+            if was_ready and failures <= self._max_transient_probe_failures:
+                busy_warn = "Wrapper Lite is busy; health probe timed out temporarily."
+                return self._snapshot(
+                    "ready" if last_auth else "needs_login",
+                    "Wrapper Lite is running (busy).",
+                    authenticated=last_auth,
+                    running=True,
+                    warning=busy_warn,
+                    error="",
+                )
+            if not was_ready:
+                return self._snapshot(
+                    "starting",
+                    "Wrapper Lite QEMU is booting...",
+                    authenticated=False,
+                    running=True,
+                    warning=accel_warn,
+                )
+            return self._snapshot(
+                "error",
+                "Wrapper Lite process is running but not responding on HTTP.",
+                authenticated=False,
+                running=True,
+                warning=accel_warn,
+                error=f"Status probe failed {failures} times in a row on 127.0.0.1:{self.http_port}.",
+            )
+        with self._lock:
+            was_ready = self._was_ready
+            self._was_ready = False
+            self._last_authenticated = False
+            self._consecutive_probe_failures = 0
+        if was_ready or exit_code is not None:
+            for line in self._tail_runtime_logs(sq):
+                self._log(line)
+            detail = f"exit code {exit_code}" if exit_code is not None else "process exited unexpectedly"
+            LOGGER.warning("Wrapper Lite stopped unexpectedly (%s).", detail)
+            self._set("error", "Wrapper Lite stopped unexpectedly.", error=f"Wrapper Lite QEMU stopped ({detail}).")
+            return self._snapshot(
+                "error",
+                "Wrapper Lite stopped unexpectedly.",
+                authenticated=False,
+                running=False,
+                warning=accel_warn,
+                error=f"Wrapper Lite QEMU stopped ({detail}).",
             )
         return self._snapshot(
             state if state == "error" else "stopped",
@@ -157,32 +258,51 @@ class WrapperAuthManager:
     def _run_start(self):
         try:
             sq = _load_setup_qemu()
+            self._reap_process()
             ready, authenticated = sq.wrapper_status(self.http_port)
             if ready:
+                with self._lock:
+                    self._was_ready = True
+                    self._last_authenticated = authenticated
+                    self._consecutive_probe_failures = 0
                 self._set(
                     "ready" if authenticated else "needs_login",
                     "Wrapper Lite is running." if authenticated else "Wrapper Lite is running. Sign in with your Apple ID.",
                     error="",
                 )
                 return
-            self._set("installing", "Installing/checking Wrapper Lite runtime...")
-            self._log("Checking Wrapper Lite QEMU runtime package...")
-            sq.install()
             accel = _default_accel()
             warn = (
                 "Running in TCG software emulation mode (no /dev/kvm). Startup can take up to a minute."
                 if accel == "tcg"
                 else ""
             )
-            self._set("starting", f"Starting Wrapper Lite ({accel})...", warning=warn)
-            self._log(f"Launching Wrapper Lite QEMU ({accel}) on port {self.http_port}...")
-            sq.start(self.http_port, accel)
-            authenticated = sq.wait_ready(self.http_port, timeout=180)
+            existing = sq.running_process()
+            if existing:
+                port = existing.get("http_port", self.http_port)
+                self._set("starting", f"Waiting for existing Wrapper Lite ({accel})...", warning=warn)
+                self._log(f"Wrapper Lite QEMU (PID {existing.get('pid')}) is already running on port {port}; waiting for readiness...")
+                authenticated = sq.wait_ready(port, timeout=180)
+            else:
+                installed = sq.is_installed() if hasattr(sq, "is_installed") else False
+                if not installed:
+                    self._set("installing", "Installing/checking Wrapper Lite runtime...")
+                    self._log("Installing Wrapper Lite QEMU runtime package...")
+                    sq.install()
+                self._set("starting", f"Starting Wrapper Lite ({accel})...", warning=warn)
+                self._log(f"Launching Wrapper Lite QEMU ({accel}) on port {self.http_port}...")
+                self._process = sq.start(self.http_port, accel)
+                authenticated = sq.wait_ready(self.http_port, timeout=180)
+            with self._lock:
+                self._was_ready = True
+                self._last_authenticated = authenticated
+                self._consecutive_probe_failures = 0
             if authenticated:
                 self._set("ready", "Wrapper Lite is running and signed in.", error="")
             else:
                 self._set("needs_login", "Wrapper Lite is running. Sign in with your Apple ID.", error="")
         except Exception as exc:
+            LOGGER.warning("Wrapper Lite startup failed: %s", exc)
             self._log(f"Startup error: {exc}")
             self._set("error", "Wrapper Lite failed to start.", error=str(exc))
         finally:
@@ -228,9 +348,11 @@ class WrapperAuthManager:
         connection = None
         try:
             sq = _load_setup_qemu()
-            self._set("installing", "Checking Wrapper Lite runtime...")
-            self._log("Checking Wrapper Lite QEMU runtime...")
-            sq.install()
+            installed = sq.is_installed() if hasattr(sq, "is_installed") else False
+            if not installed:
+                self._set("installing", "Checking Wrapper Lite runtime...")
+                self._log("Installing Wrapper Lite QEMU runtime...")
+                sq.install()
             accel = _default_accel()
             warn = (
                 "Running sign-in guest in TCG mode (no /dev/kvm). Booting may take 15–45 seconds."
@@ -312,9 +434,13 @@ class WrapperAuthManager:
                 raise RuntimeError(f"Apple sign-in did not complete cleanly{detail}.")
             self._set("starting", "Sign-in succeeded! Starting Wrapper Lite service...", error="")
             self._log("Sign-in complete; starting persistent Wrapper Lite service...")
-            sq.start(self.http_port, accel)
+            self._process = sq.start(self.http_port, accel)
             authenticated = sq.wait_ready(self.http_port, timeout=180)
             if authenticated:
+                with self._lock:
+                    self._was_ready = True
+                    self._last_authenticated = True
+                    self._consecutive_probe_failures = 0
                 self._set("ready", "Signed in to Apple and Wrapper Lite is ready.", error="")
             else:
                 self._set(

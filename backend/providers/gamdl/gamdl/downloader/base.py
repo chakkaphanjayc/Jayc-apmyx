@@ -367,9 +367,14 @@ class AppleMusicBaseDownloader:
         download_path_obj = Path(download_path)
 
         download_path_obj.parent.mkdir(parents=True, exist_ok=True)
+        thread_count = str(max(1, min(16, int(os.environ.get("APMYX_DOWNLOAD_CONNECTIONS", "8")))))
         await async_subprocess(
             self.full_nm3u8dlre_path,
             stream_url,
+            "--thread-count",
+            thread_count,
+            "--download-retry-count",
+            "5",
             "--binary-merge",
             "--no-log",
             "--log-level",

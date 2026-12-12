@@ -850,7 +850,8 @@ def put_settings(body: SettingsRequest):
         queue_max = settings.get("queue-max-attempts", 3)
         queue_retry = settings.get("queue-retry-interval", 60)
         queue_mult = settings.get("queue-retry-multiplier", 2)
-        queue_conc = settings.get("queue-concurrency", 1)
+        queue_conc = settings.get("queue-concurrency", 2)
+        dl_conns = settings.get("download-connections", 4)
         if not str(settings.get("wrapper-v2-url") or "").strip():
             settings["wrapper-v2-url"] = "http://127.0.0.1"
         settings = snapshot(settings)
@@ -858,6 +859,7 @@ def put_settings(body: SettingsRequest):
         settings["queue-retry-interval"] = max(10, min(86400, int(queue_retry)))
         settings["queue-retry-multiplier"] = max(1, min(5, int(queue_mult)))
         settings["queue-concurrency"] = max(1, min(8, int(queue_conc)))
+        settings["download-connections"] = max(1, min(16, int(dl_conns)))
     except (ValueError, BackendError) as exc:
         raise HTTPException(400, str(exc)) from exc
     save_settings(settings)

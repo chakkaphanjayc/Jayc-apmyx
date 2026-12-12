@@ -434,7 +434,7 @@ class Ripper:
             return PREFETCH_KEY
 
         async def _phase():
-            out_file = open(part_path, "wb")
+            out_file = open(part_path, "wb", buffering=262144)
             current = {"seq": None, "moof": None, "samples": []}
             done = collections.deque()  # (seq, moof, samples, key_uri)
 
@@ -591,13 +591,18 @@ class Ripper:
         async def _phase():
             task.logger.downloading()
             task.update_status(Status.DOWNLOADING)
-            headers = {}
-            if task.m3u8Info.range_start is not None:
-                headers["Range"] = (f"bytes={task.m3u8Info.range_start}-"
-                                    f"{task.m3u8Info.range_start + task.m3u8Info.range_length - 1}")
-            raw_song = bytearray()
-            async for chunk in it(WebAPI).stream_song(task.m3u8Info.uri, extra_headers=headers):
-                raw_song.extend(chunk)
+            def _on_segmented_progress(dl_bytes, tot_bytes, _bps, _conns):
+                task.downloaded_bytes = dl_bytes
+                if tot_bytes and not task.total_bytes:
+                    task.total_bytes = tot_bytes
+                notify(task)
+
+            raw_song = await it(WebAPI).download_bytes_segmented(
+                task.m3u8Info.uri,
+                range_start=task.m3u8Info.range_start,
+                range_length=task.m3u8Info.range_length,
+                on_progress=_on_segmented_progress,
+            )
 
             task.logger.decrypting()
             task.update_status(Status.DECRYPTING)
@@ -628,7 +633,7 @@ class Ripper:
                 seq += 1
             del raw_song
 
-            with open(part_path, "wb") as f:
+            with open(part_path, "wb", buffering=262144) as f:
                 f.write(bytes(out))
             del out
 
@@ -670,13 +675,18 @@ class Ripper:
             task.m3u8Info = await legacy_extract_media(await it(WrapperClient).webplayback(task.adamId))
             task.logger.downloading()
             task.update_status(Status.DOWNLOADING)
-            headers = {}
-            if task.m3u8Info.range_start is not None:
-                headers["Range"] = (f"bytes={task.m3u8Info.range_start}-"
-                                    f"{task.m3u8Info.range_start + task.m3u8Info.range_length - 1}")
-            raw_song = bytearray()
-            async for chunk in it(WebAPI).stream_song(task.m3u8Info.uri, extra_headers=headers):
-                raw_song.extend(chunk)
+            def _on_segmented_progress(dl_bytes, tot_bytes, _bps, _conns):
+                task.downloaded_bytes = dl_bytes
+                if tot_bytes and not task.total_bytes:
+                    task.total_bytes = tot_bytes
+                notify(task)
+
+            raw_song = await it(WebAPI).download_bytes_segmented(
+                task.m3u8Info.uri,
+                range_start=task.m3u8Info.range_start,
+                range_length=task.m3u8Info.range_length,
+                on_progress=_on_segmented_progress,
+            )
 
             task.logger.decrypting()
             task.update_status(Status.DECRYPTING)
@@ -706,7 +716,7 @@ class Ripper:
                 seq += 1
             del raw_song
 
-            with open(part_path, "wb") as f:
+            with open(part_path, "wb", buffering=262144) as f:
                 f.write(bytes(out))
             del out
 

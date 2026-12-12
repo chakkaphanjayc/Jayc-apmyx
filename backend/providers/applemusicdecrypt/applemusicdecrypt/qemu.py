@@ -11,6 +11,7 @@ HTTP service. This module only:
 """
 
 import asyncio
+from collections import deque
 import os
 import shlex
 import shutil
@@ -90,6 +91,25 @@ def kill_all_qemu():
 
 class QemuInstance:
     proc = None
+    _stderr_task = None
+    _stderr_tail: deque[str] | None = None
+
+    async def _drain_stderr(self, proc) -> None:
+        """Continuously drain child stderr so the OS pipe never fills and blocks QEMU."""
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                text = line.decode(errors="replace").rstrip()
+                if text and self._stderr_tail is not None:
+                    self._stderr_tail.append(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def launch_instance(self, loop: asyncio.AbstractEventLoop,
                               wait_for_regions: bool = False):
@@ -107,21 +127,32 @@ class QemuInstance:
             import subprocess as _sp
             creationflags = _sp.CREATE_NO_WINDOW
 
+        self._stderr_tail = deque(maxlen=100)
+        popen_kwargs = {}
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
         self.proc = await asyncio.create_subprocess_exec(
             *args, env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             creationflags=creationflags,
+            **popen_kwargs,
         )
+        self._stderr_task = asyncio.create_task(self._drain_stderr(self.proc))
 
         status_url = f"http://127.0.0.1:{cfg.hostPort}/status"
-        for _ in range(120):
-            if self.proc.returncode is not None:
-                stderr = (await self.proc.stderr.read()).decode(errors="replace")
-                raise QemuCrashedException("wrapper-lite-qemu exited early:\n" + stderr[-2000:])
-            try:
-                async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            for _ in range(120):
+                if self.proc.returncode is not None:
+                    if self._stderr_task is not None:
+                        try:
+                            await asyncio.wait_for(self._stderr_task, timeout=1.0)
+                        except Exception:
+                            pass
+                    stderr = "\n".join(self._stderr_tail or ())
+                    raise QemuCrashedException("wrapper-lite-qemu exited early:\n" + stderr[-2000:])
+                try:
                     resp = await client.get(status_url)
                     if resp.status_code == 200:
                         if not wait_for_regions:
@@ -136,9 +167,9 @@ class QemuInstance:
                         if regions:
                             it(GlobalLogger).logger.info("{} is ready (regions available)".format("wrapper-manager" if _manager_mode(cfg) else "wrapper-lite"))
                             return
-            except Exception:
-                pass
-            await asyncio.sleep(2)
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
         raise QemuCrashedException("timed out waiting for wrapper {} to become ready".format("manager" if _manager_mode(cfg) else "lite"))
 
     async def run_login(self, loop: asyncio.AbstractEventLoop) -> int:
@@ -188,21 +219,37 @@ class QemuInstance:
                     except Exception:
                         pass
             else:
-                # Unix: try the process group first (launcher may not have
-                # created a new one), then fall back to descendants.
+                # Unix: only signal the child's process group when it is a
+                # separate session/group; never killpg our own process group.
+                own_pgid = os.getpgrp()
                 try:
-                    os.killpg(os.getpgid(pid), 9)
+                    child_pgid = os.getpgid(pid)
+                except OSError:
+                    child_pgid = own_pgid
+                try:
+                    if child_pgid != own_pgid:
+                        os.killpg(child_pgid, 15)
+                        await asyncio.wait_for(self.proc.wait(), timeout=5)
+                    else:
+                        self.proc.terminate()
+                        await asyncio.wait_for(self.proc.wait(), timeout=5)
                 except Exception:
                     try:
-                        self.proc.terminate()
-                        await asyncio.wait_for(self.proc.wait(), timeout=10)
-                    except Exception:
-                        try:
+                        if child_pgid != own_pgid:
+                            os.killpg(child_pgid, 9)
+                        else:
                             self.proc.kill()
-                        except Exception:
-                            pass
+                    except Exception:
+                        pass
         try:
             await asyncio.wait_for(self.proc.wait(), timeout=10)
         except Exception:
             pass
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            try:
+                await self._stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._stderr_task = None
         self.proc = None

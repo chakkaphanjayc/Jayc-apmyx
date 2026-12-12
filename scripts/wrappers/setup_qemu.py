@@ -134,6 +134,30 @@ def build_initramfs(original, init_script, destination):
     os.replace(partial, destination)
 
 
+def is_installed():
+    manifest, package = source()
+    installed_path = RUNTIME / "installed.json"
+    if not installed_path.is_file():
+        return False
+    try:
+        meta = json.loads(installed_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if (
+        meta.get("revision") != manifest["revision"]
+        or meta.get("sha256") != package["sha256"]
+        or meta.get("platform") != platform_key()
+    ):
+        return False
+    if not all((RUNTIME / "package" / name).is_file() for name in REQUIRED):
+        return False
+    if not (RUNTIME / "apmyx-initramfs.cpio.gz").is_file():
+        return False
+    if not (RUNTIME / "session" / "data.img").is_file():
+        return False
+    return True
+
+
 def install(local_package=None):
     manifest, package = source()
     RUNTIME.mkdir(parents=True, exist_ok=True)
@@ -235,7 +259,18 @@ def assert_port_available(port):
             raise SetupError(f"Port {port} is already in use. Stop the other wrapper or choose --http-port.") from None
 
 
+def is_zombie(pid):
+    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        return False
+    stat_text = result.stdout.strip()
+    return bool(stat_text) and stat_text.startswith("Z")
+
+
 def process_identity(pid):
+    if is_zombie(pid):
+        return ""
     result = subprocess.run(["ps", "-o", "lstart=", "-o", "command=", "-p", str(pid)],
                             capture_output=True, text=True)
     return result.stdout.strip() if result.returncode == 0 else ""
@@ -245,11 +280,20 @@ def running_process():
     state_path = RUNTIME / "process.json"
     if not state_path.is_file():
         return None
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    identity = process_identity(state["pid"])
-    if not identity:
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        pid = int(state["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        state_path.unlink(missing_ok=True)
         return None
-    if identity != state["identity"]:
+    identity = process_identity(pid)
+    if not identity:
+        state_path.unlink(missing_ok=True)
+        return None
+    if identity != state.get("identity"):
+        if "qemu" not in identity.lower():
+            state_path.unlink(missing_ok=True)
+            return None
         raise SetupError("Saved QEMU process identity does not match. No process was stopped.")
     return state
 
@@ -275,9 +319,9 @@ def start(http_port, accel, login=False):
 def alive(pid):
     try:
         os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
+    return not is_zombie(pid)
 
 
 def monitor(port, command, arguments=None):
@@ -316,9 +360,9 @@ def stop():
     (RUNTIME / "process.json").unlink(missing_ok=True)
 
 
-def wrapper_status(http_port):
+def wrapper_status(http_port, timeout=5):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/status", timeout=3) as response:
+        with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/status", timeout=timeout) as response:
             data = json.load(response)
         regions = data["data"]["regions"]
         if data.get("code") != 0 or not isinstance(regions, list) or not all(isinstance(r, str) and r for r in regions):

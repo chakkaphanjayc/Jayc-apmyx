@@ -96,7 +96,8 @@ def default_settings():
             "queue-max-attempts": 3,
             "queue-retry-interval": 60,
             "queue-retry-multiplier": 2,
-            "queue-concurrency": 1,
+            "queue-concurrency": 2,
+            "download-connections": 4,
             "quiet-hours-enabled": False,
             "quiet-hours-start": "23:00",
             "quiet-hours-end": "07:00",
@@ -185,6 +186,7 @@ class WebService:
         self._active = {}
         self._workers = set()
         self._progress = {}
+        self._speed_samples = {}
         self._scanning_watches = set()
 
     def job_progress(self, job_id):
@@ -194,10 +196,38 @@ class WebService:
     def _record_progress(self, job_id, event):
         if event.get("event") == "progress":
             data = event.get("data") or {}
+            now = time.monotonic()
             with self._active_lock:
+                dl_bytes = data.get("downloaded_bytes")
+                speed_bps = data.get("speed_bps")
+                if speed_bps is None and isinstance(dl_bytes, (int, float)) and dl_bytes >= 0:
+                    samples = self._speed_samples.setdefault(job_id, [])
+                    if not samples or dl_bytes >= samples[-1][1]:
+                        samples.append((now, int(dl_bytes)))
+                    else:
+                        samples[:] = [(now, int(dl_bytes))]
+                    cutoff = now - 2.0
+                    while len(samples) > 1 and samples[0][0] < cutoff:
+                        samples.pop(0)
+                    if len(samples) >= 2:
+                        dt = max(0.25, samples[-1][0] - samples[0][0])
+                        db = max(0, samples[-1][1] - samples[0][1])
+                        speed_bps = db / dt
                 self._progress[job_id] = {
-                    key: data.get(key) for key in ("phase", "percent", "name", "track_num", "total_tracks")
+                    key: data.get(key)
+                    for key in (
+                        "phase",
+                        "percent",
+                        "name",
+                        "track_num",
+                        "total_tracks",
+                        "downloaded_bytes",
+                        "total_bytes",
+                        "connections",
+                    )
                 }
+                if speed_bps is not None:
+                    self._progress[job_id]["speed_bps"] = float(speed_bps)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -365,6 +395,7 @@ class WebService:
                 finally:
                     with self._active_lock:
                         self._active.pop(job["id"], None)
+                        self._speed_samples.pop(job["id"], None)
                         prog = self._progress.pop(job["id"], None)
                         if isinstance(prog, dict) and prog.get("phase"):
                             last_stage = str(prog["phase"])

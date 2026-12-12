@@ -11,6 +11,50 @@ from web.track_filters import normalize_song_identity
 AUDIO_EXTENSIONS = {".m4a", ".flac", ".mp3", ".opus", ".ogg", ".wav", ".aiff", ".aac"}
 SIDECAR_EXTENSIONS = {".lrc", ".ttml", ".txt"}
 
+AUDIO_MIME_TYPES = {
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".mp3": "audio/mpeg",
+    ".flac": "audio/flac",
+    ".opus": "audio/opus",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".aiff": "audio/aiff",
+}
+
+
+def audio_mime_type(path: Path | str) -> str:
+    """Return the browser-accurate MIME type for a supported audio file."""
+    suffix = Path(path).suffix.lower()
+    return AUDIO_MIME_TYPES.get(suffix, "application/octet-stream")
+
+
+def resolve_library_audio_path(raw_path: str, root_dir: Path | str) -> Path:
+    """Resolve a relative library audio path and ensure it stays strictly inside root_dir."""
+    raw_str = str(raw_path or "").strip()
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError("Audio path is required.")
+    if raw_str.startswith(("/", "\\")):
+        raise ValueError("Audio path must be relative to the music library root.")
+
+    candidate = Path(raw_str)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ValueError("Audio path must be a relative path without parent traversal.")
+
+    root = Path(root_dir).resolve()
+    try:
+        resolved = (root / candidate).resolve(strict=False)
+    except OSError as exc:
+        raise ValueError(f"Invalid audio path: {exc}") from exc
+
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ValueError("Audio path escapes the music library root.")
+    if not resolved.exists() or not resolved.is_file():
+        raise FileNotFoundError("Audio file not found.")
+    if resolved.suffix.lower() not in AUDIO_EXTENSIONS:
+        raise ValueError("Unsupported audio file extension.")
+    return resolved
+
 _DUP_FILENAME_RE = re.compile(
     r"(?:\s*\(\d+\)|\s*-\s*copy(?:\s*\(\d+\))?|_dup(?:licate)?|\s+copy)$",
     re.IGNORECASE,

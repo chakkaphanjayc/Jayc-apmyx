@@ -77,7 +77,13 @@
     .dup-group{border:1px solid var(--line);border-radius:11px;padding:12px 14px;margin:10px 0;background:var(--panel-2)}
     .dup-group-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:8px;border-bottom:1px solid var(--line);margin-bottom:4px;flex-wrap:wrap}
     .dup-item{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
+    .dup-item.playing{background:rgba(122,229,130,0.08);border-radius:8px;padding:8px 8px;border-color:var(--accent)}
     .dup-item:last-child{border:0}
+    .dup-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+    .categorize-box{border-top:1px solid var(--line);margin-top:14px;padding-top:12px}
+    .categorize-list{max-height:260px;overflow:auto;margin-top:8px;border:1px solid var(--line);border-radius:8px;padding:6px 10px;background:var(--panel-2)}
+    .categorize-row{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line);font-size:13px}
+    .categorize-row:last-child{border:0}
     .toast{position:fixed;right:22px;bottom:22px;z-index:20;background:#1e2423;border:1px solid var(--accent);color:#f3f5f2;padding:12px 16px;border-radius:12px;box-shadow:0 10px 30px #0008;display:flex;align-items:center;gap:12px;max-width:min(420px,calc(100vw - 32px))}
     .icon-btn{display:inline-flex;align-items:center;gap:5px}
     .token-bar{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
@@ -277,9 +283,31 @@
       </div>
       <div id="dup-all-checked-warn" class="notice warn hidden" role="alert" style="margin-bottom:10px">Warning: All copies in at least one group are selected for removal. Uncheck at least one copy to avoid losing that song completely.</div>
       <div id="dup-groups-list"></div>
+      <div class="categorize-box" aria-label="Auto-categorize song folders">
+        <div class="row spread wrap" style="margin-bottom:8px">
+          <div>
+            <h3 style="margin:0;font-size:15px">Auto-Categorize Song Folders</h3>
+            <div id="cat-summary" class="subtle" style="margin-top:2px">Preview folder moves without overwriting existing files.</div>
+          </div>
+          <div class="row wrap">
+            <label>Scheme <select id="cat-scheme" aria-label="Categorize folder scheme"><option value="artist_album">Artist / Album</option><option value="genre_artist_album">Genre / Artist / Album</option><option value="format_artist_album">Format / Artist / Album</option><option value="artist">Artist</option></select></label>
+            <label>Scope <select id="cat-scope" aria-label="Categorize scope"><option value="all">All library songs</option><option value="duplicates">Duplicate group songs</option></select></label>
+            <button id="cat-preview-btn" type="button" class="button-small">Preview Auto-Categorize</button>
+            <button id="cat-apply-btn" type="button" class="primary button-small" disabled>Apply Categorize</button>
+          </div>
+        </div>
+        <div id="cat-preview-list" class="categorize-list hidden"></div>
+      </div>
     </div>
     <div id="library-player-bar" class="panel hidden">
-      <div class="row spread wrap"><div id="library-now-playing" class="title">Now playing</div><button id="library-player-close" type="button" class="button-small">Close</button></div>
+      <div class="row spread wrap">
+        <div style="min-width:0">
+          <div id="library-now-playing" class="title">Now playing</div>
+          <div id="library-now-playing-meta" class="meta" style="word-break:break-all"></div>
+        </div>
+        <button id="library-player-close" type="button" class="button-small">Stop / Close</button>
+      </div>
+      <div id="library-player-error" class="notice error hidden" role="alert" style="margin-top:8px"></div>
       <audio id="library-audio" controls style="width:100%;margin-top:8px"></audio>
     </div>
     <p class="subtle">Lyrics sync uses embedded Apple song IDs or matches title, artist and album tags. You can also enter a song ID for an individual track.</p>
@@ -2140,8 +2168,18 @@ function renderLibraryPage(){
     info.append(el("div",track.title,"title"),el("div",`${track.artist} · ${track.album}`,"meta"),status);
     appendStatusBadges(info,{track_id:track.track_id,type:"songs",downloaded:true});
     const acts=el("div",undefined,"row wrap lib-actions");
-    const play=el("button","▶","button-small");play.title=`Play ${track.title}`;
-    play.onclick=()=>{$("library-now-playing").textContent=`${track.title} — ${track.artist}`;$("library-audio").src=`/api/library/file?filepath=${encodeURIComponent(track.filepath)}`;$("library-player-bar").classList.remove("hidden");$("library-audio").play().catch(()=>{});};
+    const play=el("button",currentPlayingPath&&track.rel_path===currentPlayingPath&&!$("library-audio")?.paused?"⏸ Pause":"▶ Play","button-small");
+    play.title=`Play ${track.title}`;
+    play.dataset.playPath=track.rel_path||"";
+    play.onclick=()=>{
+      if(track.rel_path){playLibraryTrack(track);return;}
+      $("library-now-playing").textContent=`${track.title} — ${track.artist}`;
+      $("library-now-playing-meta").textContent=track.filepath||"";
+      $("library-player-error").classList.add("hidden");
+      $("library-audio").src=`/api/library/file?filepath=${encodeURIComponent(track.filepath)}`;
+      $("library-player-bar").classList.remove("hidden");
+      $("library-audio").play().catch(()=>{});
+    };
     acts.append(play);
     if(!track.has_lyrics){
       const entry={track,status,button:el("button","Sync lyrics","button-small")};
@@ -2166,7 +2204,90 @@ function renderLibraryPage(){
 $("library-search").oninput=()=>{libraryPage=1;renderLibraryPage();};
 $("lib-prev").onclick=()=>{libraryPage--;renderLibraryPage();};
 $("lib-next").onclick=()=>{libraryPage++;renderLibraryPage();};
-$("library-player-close").onclick=()=>{$("library-audio").pause();$("library-player-bar").classList.add("hidden");};
+let currentPlayingPath=null,playingTranscodeFallback=false,playingTrackInfo=null;
+function buildLibraryAudioUrl(relPath,transcode=false){
+  return `/api/library/audio?path=${encodeURIComponent(relPath)}${transcode?"&transcode=1":""}`;
+}
+function formatAudioMeta(track){
+  const parts=[track.codec||track.quality_tier||"Audio",formatBytes(track.size_bytes||0)];
+  if(track.sample_rate)parts.push(`${Math.round(track.sample_rate/100)/10}kHz`);
+  if(track.bits_per_sample)parts.push(`${track.bits_per_sample}-bit`);
+  if(track.bitrate)parts.push(`${Math.round(track.bitrate/1000)} kbps`);
+  if(track.rel_path)parts.push(track.rel_path);
+  return parts.join(" · ");
+}
+function syncPlaybackButtons(){
+  const audio=$("library-audio");
+  const isPaused=!audio||audio.paused;
+  document.querySelectorAll("[data-play-path]").forEach(btn=>{
+    const active=Boolean(currentPlayingPath&&btn.dataset.playPath===currentPlayingPath&&!isPaused);
+    btn.textContent=active?"⏸ Pause":"▶ Play";
+  });
+  document.querySelectorAll(".dup-item[data-rel-path]").forEach(row=>{
+    const active=Boolean(currentPlayingPath&&row.dataset.relPath===currentPlayingPath);
+    row.classList.toggle("playing",active);
+  });
+}
+function stopLibraryPlayback(hideBar=true){
+  const audio=$("library-audio");
+  if(audio){audio.pause();audio.removeAttribute("src");audio.load();}
+  currentPlayingPath=null;playingTranscodeFallback=false;playingTrackInfo=null;
+  if(hideBar){
+    $("library-player-bar").classList.add("hidden");
+    $("library-player-error").classList.add("hidden");
+  }
+  syncPlaybackButtons();
+}
+function playLibraryTrack(track){
+  const audio=$("library-audio"),errEl=$("library-player-error");
+  if(!track||!track.rel_path)return;
+  if(currentPlayingPath===track.rel_path){
+    if(audio.paused){audio.play().catch(()=>{});}
+    else{audio.pause();}
+    syncPlaybackButtons();
+    return;
+  }
+  currentPlayingPath=track.rel_path;
+  playingTranscodeFallback=false;
+  playingTrackInfo=track;
+  $("library-now-playing").textContent=`${track.title||"Untitled"} — ${track.artist||"Unknown Artist"}`;
+  $("library-now-playing-meta").textContent=formatAudioMeta(track);
+  errEl.classList.add("hidden");errEl.textContent="";
+  $("library-player-bar").classList.remove("hidden");
+  audio.src=buildLibraryAudioUrl(track.rel_path,false);
+  audio.play().catch(()=>{});
+  syncPlaybackButtons();
+}
+{
+  const audio=$("library-audio");
+  if(audio){
+    audio.addEventListener("play",syncPlaybackButtons);
+    audio.addEventListener("pause",syncPlaybackButtons);
+    audio.addEventListener("ended",syncPlaybackButtons);
+    audio.addEventListener("error",async()=>{
+      if(!currentPlayingPath)return;
+      const errEl=$("library-player-error");
+      if(!playingTranscodeFallback){
+        playingTranscodeFallback=true;
+        audio.src=buildLibraryAudioUrl(currentPlayingPath,true);
+        audio.play().catch(()=>{});
+        return;
+      }
+      let msg="Unable to play this audio file in your browser.";
+      try{
+        const resp=await fetch(buildLibraryAudioUrl(currentPlayingPath,true));
+        if(!resp.ok){
+          const data=await resp.json().catch(()=>({detail:resp.statusText}));
+          msg=extractErrorMessage(data,msg);
+        }
+      }catch(e){msg=extractErrorMessage(e,msg);}
+      errEl.textContent=`Playback failed: ${msg}`;
+      errEl.classList.remove("hidden");
+      syncPlaybackButtons();
+    });
+  }
+}
+$("library-player-close").onclick=()=>stopLibraryPlayback(true);
 $("scan-library").onclick=async()=>{
   const btn=$("scan-library"),errEl=$("library-scan-status");
   btn.disabled=true;btn.textContent="Scanning…";
@@ -2251,6 +2372,8 @@ function renderDuplicateGroups(data){
     box.append(head);
     for(const item of grp.items||[]){
       const row=el("div",undefined,"dup-item");
+      row.dataset.relPath=item.rel_path;
+      if(currentPlayingPath&&currentPlayingPath===item.rel_path)row.classList.add("playing");
       const check=el("input");check.type="checkbox";check.checked=dupSelectedPaths.has(item.rel_path);
       check.setAttribute("aria-label",`Select duplicate ${item.rel_path}`);
       check.onchange=()=>{
@@ -2265,8 +2388,16 @@ function renderDuplicateGroups(data){
       if(item.bits_per_sample)metaParts.push(`${item.bits_per_sample}-bit`);
       if(item.bitrate)metaParts.push(`${Math.round(item.bitrate/1000)} kbps`);
       info.append(pathEl,el("div",metaParts.join(" · "),"meta"));
+      const actions=el("div",undefined,"dup-actions");
+      const isPlayingThis=Boolean(currentPlayingPath&&currentPlayingPath===item.rel_path&&!$("library-audio")?.paused);
+      const playBtn=el("button",isPlayingThis?"⏸ Pause":"▶ Play","button-small");
+      playBtn.type="button";
+      playBtn.dataset.playPath=item.rel_path;
+      playBtn.setAttribute("aria-label",`Play ${item.rel_path}`);
+      playBtn.onclick=()=>playLibraryTrack(item);
       const badge=el("span",item.keep?"KEEP":"REMOVE",item.keep?"pill ok":"pill warn");
-      row.append(check,info,badge);
+      actions.append(playBtn,badge);
+      row.append(check,info,actions);
       box.append(row);
     }
     root.append(box);
@@ -2325,6 +2456,8 @@ $("dup-clean-btn").onclick=async()=>{
   const btn=$("dup-clean-btn");btn.disabled=true;btn.textContent="Cleaning…";
   try{
     const res=await api("/api/library/duplicates/clean",{method:"POST",body:JSON.stringify({paths})});
+    const deletedSet=new Set(res.deleted||paths);
+    if(currentPlayingPath&&deletedSet.has(currentPlayingPath))stopLibraryPlayback(true);
     const delCount=res.deleted_count||0,freed=formatBytes(res.freed_bytes||0),errCount=(res.errors||[]).length;
     showToast(`Cleaned ${delCount} duplicate${delCount===1?"":"s"}, freed ${freed}${errCount?` (${errCount} error${errCount===1?"":"s"})`:""}.`);
     const libData=await api("/api/library");
@@ -2335,6 +2468,102 @@ $("dup-clean-btn").onclick=async()=>{
     showToast(`Cleanup failed: ${extractErrorMessage(e)}`);
   }finally{
     updateDupSelectionState();
+  }
+};
+let categorizePlan=null,catSelectedPaths=new Set();
+function formatCategorizeSummary(summary){
+  const m=summary?.move_count||0,u=summary?.unchanged_count||0,c=summary?.conflict_count||0;
+  return `${m} to move · ${u} already organized · ${c} conflict${c===1?"":"s"}`;
+}
+function updateCatApplyState(){
+  const btn=$("cat-apply-btn");
+  if(!btn)return;
+  const count=catSelectedPaths.size;
+  btn.disabled=count===0;
+  btn.textContent=count>0?`Apply Categorize (${count})`:"Apply Categorize";
+}
+function renderCategorizePreview(plan){
+  categorizePlan=plan;
+  const summaryEl=$("cat-summary"),listEl=$("cat-preview-list");
+  summaryEl.textContent=formatCategorizeSummary(plan?.summary||{});
+  listEl.replaceChildren();
+  const items=plan?.items||[];
+  if(!items.length){
+    listEl.classList.remove("hidden");
+    listEl.append(el("div","No tracks matched the selected scope.","meta"));
+    catSelectedPaths.clear();
+    updateCatApplyState();
+    return;
+  }
+  listEl.classList.remove("hidden");
+  for(const item of items){
+    const row=el("div",undefined,"categorize-row");
+    const check=el("input");check.type="checkbox";
+    if(item.status==="move"){
+      check.checked=catSelectedPaths.has(item.from);
+      check.setAttribute("aria-label",`Move ${item.from}`);
+      check.onchange=()=>{
+        if(check.checked)catSelectedPaths.add(item.from);
+        else catSelectedPaths.delete(item.from);
+        updateCatApplyState();
+      };
+    }else{
+      check.disabled=true;
+    }
+    const detail=el("div");detail.style.minWidth="0";detail.style.wordBreak="break-all";
+    detail.append(el("div",item.status==="unchanged"?item.from:`${item.from} → ${item.to}`,"title"));
+    const subParts=[];
+    if(item.reason)subParts.push(item.reason);
+    if((item.sidecars||[]).length)subParts.push(`+${item.sidecars.length} sidecar${item.sidecars.length===1?"":"s"}`);
+    if(subParts.length)detail.append(el("div",subParts.join(" · "),"meta"));
+    const pillCls=item.status==="move"?"pill ok":item.status==="conflict"?"pill warn":"pill";
+    const pillText=item.status==="move"?"MOVE":item.status==="conflict"?"CONFLICT":"ORGANIZED";
+    row.append(check,detail,el("span",pillText,pillCls));
+    listEl.append(row);
+  }
+  updateCatApplyState();
+}
+$("cat-preview-btn").onclick=async()=>{
+  const btn=$("cat-preview-btn");
+  btn.disabled=true;btn.textContent="Previewing…";
+  try{
+    const scheme=$("cat-scheme").value,scope=$("cat-scope").value;
+    const plan=await api("/api/library/categorize/preview",{method:"POST",body:JSON.stringify({scheme,scope})});
+    catSelectedPaths.clear();
+    for(const item of plan.items||[]){
+      if(item.status==="move")catSelectedPaths.add(item.from);
+    }
+    renderCategorizePreview(plan);
+  }catch(e){
+    showToast(`Categorize preview failed: ${extractErrorMessage(e)}`);
+  }finally{
+    btn.disabled=false;btn.textContent="Preview Auto-Categorize";
+  }
+};
+$("cat-apply-btn").onclick=async()=>{
+  const paths=[...catSelectedPaths];
+  if(!paths.length)return;
+  const scheme=$("cat-scheme").value,scope=$("cat-scope").value;
+  if(!confirm(`Move ${paths.length} song${paths.length===1?"":"s"} into categorized folders under /music? Existing files will never be overwritten.`))return;
+  const btn=$("cat-apply-btn");
+  btn.disabled=true;btn.textContent="Applying…";
+  try{
+    const res=await api("/api/library/categorize/apply",{method:"POST",body:JSON.stringify({scheme,scope,paths})});
+    const movedPaths=new Set((res.moved||[]).map(m=>m.from));
+    if(currentPlayingPath&&movedPaths.has(currentPlayingPath))stopLibraryPlayback(true);
+    const movedN=res.moved_count||0,conflictN=res.conflict_count||0,errN=(res.errors||[]).length;
+    showToast(`Categorized ${movedN} song${movedN===1?"":"s"}${conflictN?`, ${conflictN} conflict${conflictN===1?"":"s"} skipped`:""}${errN?` (${errN} error${errN===1?"":"s"})`:""}.`,true);
+    catSelectedPaths.clear();
+    $("cat-preview-list").classList.add("hidden");
+    $("cat-summary").textContent=`Last run: ${movedN} moved · ${res.unchanged_count||0} already organized · ${conflictN} conflict${conflictN===1?"":"s"}`;
+    const libData=await api("/api/library");
+    libraryTracks=libData.tracks||[];libraryPage=1;renderLibraryPage();
+    await scanLibraryDuplicates(false);
+    refreshCatalogStatus();
+  }catch(e){
+    showToast(`Categorize failed: ${extractErrorMessage(e)}`);
+  }finally{
+    updateCatApplyState();
   }
 };
 async function saveArtwork(item){try{const result=await api("/api/artwork",{method:"POST",body:JSON.stringify({item_id:item.id,artwork_url:item.artworkUrl})});alert(`Saved to ${result.path}`);}catch(e){alert(e.message);}}

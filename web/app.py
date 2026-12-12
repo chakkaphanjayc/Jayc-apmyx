@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unicodedata
@@ -30,7 +31,18 @@ from backend.shared.lyrics import extras_for, render_lyrics
 from src.core.bridge_client import request_for, run_request
 
 from . import apple
-from .library_duplicates import clean_library_duplicates, find_library_duplicates
+from .library_categorize import (
+    CATEGORIZE_SCHEMES,
+    CATEGORIZE_SCOPES,
+    apply_library_categorization,
+    plan_library_categorization,
+)
+from .library_duplicates import (
+    audio_mime_type,
+    clean_library_duplicates,
+    find_library_duplicates,
+    resolve_library_audio_path,
+)
 from .track_filters import (
     PREVENT_DUPLICATE_SONGS_KEY,
     REFUSE_INSTRUMENTAL_KEY,
@@ -147,6 +159,18 @@ class BatchWatchRequest(BaseModel):
 
 class LibraryDuplicatesCleanRequest(BaseModel):
     paths: list[str] = Field(..., min_length=1, max_length=5000)
+
+
+class LibraryCategorizePreviewRequest(BaseModel):
+    scheme: str = Field(default="artist_album")
+    scope: str = Field(default="all")
+    rebuild: bool = Field(default=False)
+
+
+class LibraryCategorizeApplyRequest(BaseModel):
+    scheme: str = Field(default="artist_album")
+    scope: str = Field(default="all")
+    paths: list[str] | None = Field(default=None, max_length=5000)
 
 
 class ProfileCreateRequest(BaseModel):
@@ -1568,6 +1592,93 @@ def library_file(filepath: str):
     return FileResponse(target, filename=target.name, media_type="application/octet-stream")
 
 
+@app.get("/api/library/audio", dependencies=[Depends(require_login)])
+def library_audio(path: str, transcode: bool = False):
+    require_music_mount()
+    try:
+        target = resolve_library_audio_path(path, music_dir())
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    if not transcode:
+        return FileResponse(
+            target,
+            media_type=audio_mime_type(target),
+            filename=target.name,
+        )
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise HTTPException(
+            503,
+            "Audio transcoding requires ffmpeg, which is not installed on the server.",
+        )
+
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(target),
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        "-f",
+        "mp3",
+        "pipe:1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+    first_chunk = proc.stdout.read(8192)
+    if not first_chunk and proc.poll() not in (None, 0):
+        stderr_text = (proc.stderr.read().decode("utf-8", "replace") if proc.stderr else "").strip()
+        proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+        proc.wait()
+        raise HTTPException(502, stderr_text or "ffmpeg failed to transcode audio.")
+
+    def _stream():
+        try:
+            if first_chunk:
+                yield first_chunk
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            if proc.stderr:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            else:
+                proc.wait()
+
+    return StreamingResponse(
+        _stream(),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @app.post("/api/direct-download", dependencies=[Depends(require_login)])
 async def direct_download(payload: DownloadRequest):
     url = _validate_media_url(payload.url)
@@ -1942,6 +2053,65 @@ def library_duplicates_clean(body: LibraryDuplicatesCleanRequest):
     result = clean_library_duplicates(body.paths, music_dir())
     if result["deleted"]:
         service.store.sync_library_index([], missing_paths=result["deleted"], rebuild=False)
+    return {
+        **result,
+        "catalog_status": service.store.get_catalog_status(),
+    }
+
+
+@app.get("/api/library/categorize/preview", dependencies=[Depends(require_login)])
+def library_categorize_preview_get(
+    scheme: str = "artist_album",
+    scope: str = "all",
+    rebuild: bool = False,
+):
+    return _library_categorize_preview(scheme=scheme, scope=scope, rebuild=rebuild)
+
+
+@app.post("/api/library/categorize/preview", dependencies=[Depends(require_login)])
+def library_categorize_preview_post(body: LibraryCategorizePreviewRequest):
+    return _library_categorize_preview(scheme=body.scheme, scope=body.scope, rebuild=body.rebuild)
+
+
+def _library_categorize_preview(scheme: str, scope: str, rebuild: bool) -> dict:
+    if scheme not in CATEGORIZE_SCHEMES:
+        raise HTTPException(400, f"Unsupported categorization scheme: {scheme}")
+    if scope not in CATEGORIZE_SCOPES:
+        raise HTTPException(400, f"Unsupported categorization scope: {scope}")
+    scanned = _scan_library(rebuild=rebuild)
+    plan = plan_library_categorization(
+        scanned["tracks"],
+        music_dir(),
+        scheme=scheme,
+        scope=scope,
+    )
+    return {
+        **plan,
+        "index": scanned["index"],
+    }
+
+
+@app.post("/api/library/categorize/apply", dependencies=[Depends(require_login)])
+def library_categorize_apply(body: LibraryCategorizeApplyRequest):
+    if body.scheme not in CATEGORIZE_SCHEMES:
+        raise HTTPException(400, f"Unsupported categorization scheme: {body.scheme}")
+    if body.scope not in CATEGORIZE_SCOPES:
+        raise HTTPException(400, f"Unsupported categorization scope: {body.scope}")
+    scanned = _scan_library(rebuild=False)
+    result = apply_library_categorization(
+        scanned["tracks"],
+        music_dir(),
+        scheme=body.scheme,
+        scope=body.scope,
+        paths=body.paths,
+    )
+    if result["moved"]:
+        service.store.sync_library_index(
+            [],
+            missing_paths=[m["from"] for m in result["moved"]],
+            rebuild=False,
+        )
+        _scan_library(rebuild=False)
     return {
         **result,
         "catalog_status": service.store.get_catalog_status(),

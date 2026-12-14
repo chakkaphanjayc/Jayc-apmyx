@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from backend.router.common import validate_request
+from backend.shared.tagging import SharedTagger
 from web import apple
 from web.service import WebService, check_music_dir, is_quiet_hours, validate_webhook_url
 from web.store import Store
@@ -163,6 +165,225 @@ class PublicationTests(unittest.TestCase):
                     saved = store.get_job(job_id)
                     self.assertEqual(saved["state"], "failed")
                     self.assertEqual(saved["error_details"]["code"], "verification_failed")
+                    details = saved["error_details"]["details"]
+                    self.assertIn("Reported artifacts:", details)
+                    self.assertIn("completed=", details)
+                    self.assertIn("skipped=", details)
+                    self.assertIn("skipped_existing=", details)
+                    self.assertIn("keys=", details)
+
+    def test_integer_skipped_completes_as_already_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            root.mkdir()
+            with patch.dict(os.environ, {"APMYX_MUSIC_DIR": str(root), "APMYX_REQUIRE_MOUNT": "0"}):
+                store = Store(Path(tmp) / "state.sqlite3")
+                service = WebService(
+                    store,
+                    bridge_runner=lambda _: {
+                        "completed": 0,
+                        "skipped": 1,
+                        "artifacts": [],
+                    },
+                )
+                job_id = store.enqueue({"url": "https://music.apple.com/jp/album/worth-it/6801521468?i=6801521469", "quality": "ALAC"})
+                service._run_job(store.claim_job())
+                saved = store.get_job(job_id)
+                self.assertEqual(saved["state"], "complete")
+                self.assertIsNone(saved["error"])
+                self.assertTrue(saved["already_exists"])
+                self.assertEqual(saved["result_details"]["status_note"], "Already exists")
+                self.assertEqual(saved["result_details"]["skipped_count"], 1)
+
+    def test_verification_failed_details_include_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            root.mkdir()
+            with patch.dict(os.environ, {"APMYX_MUSIC_DIR": str(root), "APMYX_REQUIRE_MOUNT": "0"}):
+                store = Store(Path(tmp) / "state-dict.sqlite3")
+                service = WebService(
+                    store,
+                    bridge_runner=lambda _: {
+                        "completed": 1,
+                        "skipped": 0,
+                        "skipped_existing": 0,
+                        "artifacts": [],
+                        "extra": True,
+                    },
+                )
+                job_id = store.enqueue({})
+                service._run_job(store.claim_job())
+                saved = store.get_job(job_id)
+                self.assertEqual(saved["state"], "failed")
+                self.assertEqual(saved["error_details"]["code"], "verification_failed")
+                details = saved["error_details"]["details"]
+                self.assertIn("Reported artifacts: []", details)
+                self.assertIn("completed=1", details)
+                self.assertIn("skipped=0", details)
+                self.assertIn("skipped_existing=0", details)
+                self.assertIn("keys=['artifacts', 'completed', 'extra', 'skipped', 'skipped_existing']", details)
+
+                store_non_dict = Store(Path(tmp) / "state-nondict.sqlite3")
+                service_non_dict = WebService(store_non_dict, bridge_runner=lambda _: ["unexpected"])
+                job_id2 = store_non_dict.enqueue({})
+                service_non_dict._run_job(store_non_dict.claim_job())
+                saved2 = store_non_dict.get_job(job_id2)
+                self.assertEqual(saved2["state"], "failed")
+                self.assertEqual(saved2["error_details"]["code"], "verification_failed")
+                self.assertIn("Reported artifacts: []", saved2["error_details"]["details"])
+                self.assertIn("Result type: list", saved2["error_details"]["details"])
+
+    def test_worth_it_end_to_end_validate_tagger_and_service_paths(self):
+        url = "https://music.apple.com/jp/album/worth-it/6801521468?i=6801521469"
+        stub_track = {
+            "id": "6801521469",
+            "type": "songs",
+            "attributes": {
+                "name": "Worth it",
+                "artistName": "ReGLOSS",
+                "albumName": "Worth it",
+                "genreNames": ["J-Pop"],
+                "trackNumber": 1,
+                "discNumber": 1,
+                "releaseDate": "2026-01-01",
+                "isrc": "JP0000000001",
+            },
+            "relationships": {"artists": {"data": [{"id": "1700000001"}]}},
+        }
+        stub_album = {
+            "id": "6801521468",
+            "type": "albums",
+            "attributes": {
+                "name": "Worth it",
+                "artistName": "ReGLOSS",
+                "trackCount": 1,
+                "releaseDate": "2026-01-01",
+                "recordLabel": "cover corp.",
+                "copyright": "cover corp.",
+            },
+            "relationships": {
+                "tracks": {"data": [{"id": "6801521469", "attributes": {"discNumber": 1}}]}
+            },
+        }
+        stub_m3u8 = (
+            "#EXTM3U\n"
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac",NAME="ALAC"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=1411200,AUDIO="audio-alac"\n'
+            "alac_stream.m3u8\n"
+        )
+
+        class _FakeMP4:
+            def __init__(self, path):
+                self.path = path
+                self.tags = {}
+                self.saved = False
+
+            def add_tags(self):
+                self.tags = {}
+
+            def save(self):
+                self.saved = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            alac_dir = root / "ALAC"
+            aac_dir = root / "AAC"
+            atmos_dir = root / "Atmos"
+            mv_dir = root / "Music Videos"
+            for folder in (alac_dir, aac_dir, atmos_dir, mv_dir):
+                folder.mkdir(parents=True)
+
+            out_file = alac_dir / "ReGLOSS" / "Worth it (2026)" / "01. Worth it.m4a"
+            out_file.parent.mkdir(parents=True)
+            out_file.write_bytes(b"ftypM4A dummy audio")
+
+            base_settings = {
+                "alac-save-folder": str(alac_dir),
+                "aac-save-folder": str(aac_dir),
+                "atmos-save-folder": str(atmos_dir),
+                "mv-save-folder": str(mv_dir),
+                "embed-cover": False,
+                "save-cover-file": False,
+                "embed-lrc": False,
+                "save-lrc-file": False,
+            }
+
+            with patch.dict(os.environ, {"APMYX_MUSIC_DIR": str(root), "APMYX_REQUIRE_MOUNT": "0"}), patch(
+                "backend.shared.tagging.MP4", _FakeMP4
+            ):
+                # 1) Published-artifact path
+                store = Store(Path(tmp) / "state-e2e.sqlite3")
+
+                def publish_runner(attempt_req):
+                    self.assertIn("audio-alac", stub_m3u8)
+                    validated = validate_request(
+                        {"version": 1, "operation": "download", **attempt_req}
+                    )
+                    tagger = SharedTagger(validated)
+                    receipt = tagger.tag(
+                        {
+                            "version": 1,
+                            "path": str(out_file),
+                            "track": stub_track,
+                            "album": stub_album,
+                        }
+                    )
+                    return {
+                        "completed": 1,
+                        "skipped": 0,
+                        "artifacts": [receipt],
+                        "requested_quality": validated["quality"],
+                        "actual_quality": validated["quality"],
+                    }
+
+                service_pub = WebService(store, bridge_runner=publish_runner)
+                pub_job_id = store.enqueue(
+                    {
+                        "operation": "download",
+                        "url": url,
+                        "quality": "ALAC",
+                        "track_ids": ["6801521469"],
+                        "settings": base_settings,
+                    }
+                )
+                service_pub._run_job(store.claim_job())
+                pub_saved = store.get_job(pub_job_id)
+                self.assertEqual(pub_saved["state"], "complete")
+                self.assertIsNone(pub_saved["error"])
+                self.assertFalse(pub_saved["already_exists"])
+                self.assertEqual(pub_saved["result_details"]["actual_quality"], "ALAC")
+
+                # 2) Skipped-existing path (integer skipped count)
+                def skipped_runner(attempt_req):
+                    validated = validate_request(
+                        {"version": 1, "operation": "download", **attempt_req}
+                    )
+                    self.assertTrue(out_file.is_file())
+                    return {
+                        "completed": 0,
+                        "skipped": 1,
+                        "artifacts": [],
+                        "requested_quality": validated["quality"],
+                        "actual_quality": validated["quality"],
+                    }
+
+                service_skip = WebService(store, bridge_runner=skipped_runner)
+                skip_job_id = store.enqueue(
+                    {
+                        "operation": "download",
+                        "url": url,
+                        "quality": "ALAC",
+                        "track_ids": ["6801521469"],
+                        "settings": base_settings,
+                    }
+                )
+                service_skip._run_job(store.claim_job())
+                skip_saved = store.get_job(skip_job_id)
+                self.assertEqual(skip_saved["state"], "complete")
+                self.assertIsNone(skip_saved["error"])
+                self.assertTrue(skip_saved["already_exists"])
+                self.assertEqual(skip_saved["result_details"]["status_note"], "Already exists")
+                self.assertEqual(skip_saved["result_details"]["skipped_count"], 1)
 
     def test_expired_session_is_labeled(self):
         self.assertIn("Authentication required", WebService._friendly_error(RuntimeError("401")))

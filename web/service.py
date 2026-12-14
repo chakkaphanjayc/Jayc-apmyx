@@ -543,6 +543,8 @@ class WebService:
         skipped_existing = int(
             (result.get("skipped_existing") if isinstance(result, dict) else 0) or 0
         )
+        if isinstance(skipped_raw, int) and not isinstance(skipped_raw, bool):
+            skipped_existing = max(skipped_existing, skipped_raw)
         completed_count = (
             int(result["completed"] or 0)
             if isinstance(result, dict)
@@ -563,6 +565,15 @@ class WebService:
         )
         if not verified and not already_exists:
             msg = "The bridge did not report a published audio file that could be verified."
+            if isinstance(result, dict):
+                diag = (
+                    f"completed={result.get('completed')!r}, "
+                    f"skipped={result.get('skipped')!r}, "
+                    f"skipped_existing={result.get('skipped_existing')!r}, "
+                    f"keys={sorted(str(k) for k in result.keys())!r}"
+                )
+            else:
+                diag = f"Result type: {type(result).__name__}"
             self.store.finish_job(
                 job["id"],
                 False,
@@ -575,7 +586,7 @@ class WebService:
                     "retryable": False,
                     "attempt": job.get("attempts"),
                     "timestamp": time.time(),
-                    "details": f"Reported artifacts: {published!r}",
+                    "details": f"Reported artifacts: {published!r}\n{diag}",
                 },
             )
             return

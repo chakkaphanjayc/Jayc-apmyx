@@ -215,7 +215,8 @@
   </section>
   <section id="queue" class="page">
     <div class="row spread wrap"><h1>Live queue</h1><button id="refresh-queue" type="button" class="button-small">Refresh</button></div>
-    <p class="subtle">Downloads run one at a time in the background. Configure max attempts and retry interval in Settings.</p>
+    <p class="subtle">Downloads run concurrently in the background. Configure concurrency, max attempts, and retry interval in Settings.</p>
+    <div id="queue-status-banner" class="notice warn hidden" role="status" style="margin-bottom:12px"></div>
     <div class="panel stack" style="gap:12px;padding:14px 16px">
       <div class="row wrap">
         <input id="queue-search" class="grow" placeholder="Search queue by title, artist, album, URL, or error…" aria-label="Search live queue">
@@ -1757,7 +1758,7 @@ function readableJobTitle(request, p, fallback){
   return fallback||"Download job";
 }
 const selectedJobIds=new Set();
-let lastJobsSnapshot="",cachedJobs=[];
+let lastJobsSnapshot="",cachedJobs=[],selectedJobStates=new Map(),lastQueueCounts={all:0,downloading:0,queued:0,waiting:0,complete:0,errors:0};
 function isRetryWaiting(job){
   if(!job)return false;
   if(job.state==="retry_waiting")return true;
@@ -1813,12 +1814,23 @@ function formatCountdown(epochSec){
   const rem=Math.max(0,Math.ceil(epochSec-Date.now()/1000));
   return rem>0?`Retrying in ${rem}s`:"Retrying soon…";
 }
+function updateSelectionCheckboxes(){
+  for(const chk of document.querySelectorAll('#queue input.job-select[data-job-id]')){
+    chk.checked=selectedJobIds.has(chk.dataset.jobId);
+  }
+  for(const grp of document.querySelectorAll('#queue .job-group')){
+    const grpChk=grp.querySelector('.group-check');
+    if(!grpChk)continue;
+    const items=[...grp.querySelectorAll('input.job-select[data-job-id]')];
+    grpChk.checked=items.length>0&&items.every(c=>c.checked);
+  }
+}
 function updateBatchButtons(){
-  const selJobs=cachedJobs.filter(j=>selectedJobIds.has(j.id));
-  $("queue-sel-count").textContent=`${selJobs.length} selected`;
-  $("queue-batch-cancel").disabled=!selJobs.some(j=>["pending","running","retry_waiting"].includes(j.state));
-  $("queue-batch-retry").disabled=!selJobs.some(j=>["failed","skipped","cancelled"].includes(j.state));
-  $("queue-batch-delete").disabled=!selJobs.some(j=>j.state!=="running");
+  const selStates=[...selectedJobIds].map(id=>selectedJobStates.get(id)).filter(Boolean);
+  $("queue-sel-count").textContent=`${selectedJobIds.size} selected`;
+  $("queue-batch-cancel").disabled=!selStates.some(s=>["pending","running","retry_waiting"].includes(s));
+  $("queue-batch-retry").disabled=!selStates.some(s=>["failed","skipped","cancelled"].includes(s));
+  $("queue-batch-delete").disabled=!selStates.some(s=>s!=="running");
 }
 let lastErrorTrigger=null,activeErrorModalJob=null;
 function formatJobErrorDetailsText(job){
@@ -1842,10 +1854,7 @@ function formatJobErrorDetailsText(job){
   ].filter(x=>x!==null);
   return lines.join("\n");
 }
-function openJobErrorModal(job, trigger=document.activeElement){
-  lastErrorTrigger=trigger;
-  activeErrorModalJob=job;
-  const dialog=$("job-error-dialog");
+function _populateErrorModal(job){
   const d=job.error_details||{};
   const req=job.request||{};
   $("job-error-title").textContent=readableJobTitle(req,job.progress,job.track_id);
@@ -1871,7 +1880,21 @@ function openJobErrorModal(job, trigger=document.activeElement){
   const canRetry=["failed","skipped","cancelled"].includes(job.state);
   retryBtn.classList.toggle("hidden",!canRetry);
   retryBtn.disabled=false;
+}
+function openJobErrorModal(job, trigger=document.activeElement){
+  lastErrorTrigger=trigger;
+  activeErrorModalJob=job;
+  const dialog=$("job-error-dialog");
+  _populateErrorModal(job);
   dialog.showModal();
+  if(job._compact&&job.error_details?.has_details){
+    api(`/api/jobs/${encodeURIComponent(job.id)}`).then(full=>{
+      if(activeErrorModalJob?.id===job.id&&dialog.open){
+        activeErrorModalJob=full;
+        _populateErrorModal(full);
+      }
+    }).catch(()=>{});
+  }
 }
 $("job-error-close-top").onclick=()=>$("job-error-dialog").close();
 $("job-error-dialog").onclose=()=>{if(lastErrorTrigger&&typeof lastErrorTrigger.focus==="function"){lastErrorTrigger.focus({preventScroll:true});lastErrorTrigger=null;}};
@@ -1908,8 +1931,8 @@ function renderJobRow(job){
   const chk=el("input");chk.type="checkbox";chk.className="job-select";chk.checked=selectedJobIds.has(job.id);
   chk.dataset.jobId=String(job.id);chk.dataset.role="select";
   chk.setAttribute("aria-label",`Select ${title}`);
-  chk.onchange=()=>{if(chk.checked)selectedJobIds.add(job.id);else selectedJobIds.delete(job.id);updateBatchButtons();};
-  if(request.artwork_url){const img=el("img",undefined,"art");img.src=request.artwork_url;img.alt="";img.style.width="48px";img.style.height="48px";left.append(img);}
+  chk.onchange=()=>{if(chk.checked){selectedJobIds.add(job.id);selectedJobStates.set(job.id,job.state);}else{selectedJobIds.delete(job.id);selectedJobStates.delete(job.id);}updateSelectionCheckboxes();updateBatchButtons();};
+  if(request.artwork_url){const img=el("img",undefined,"art");img.src=request.artwork_url;img.alt="";img.loading="lazy";img.style.width="48px";img.style.height="48px";left.append(img);}
   const titleRow=el("div",undefined,"row wrap");
   titleRow.append(el("div",title,"title"));
   const qBadge=formatQualityBadge(job);
@@ -1980,7 +2003,7 @@ function renderGroupedJobs(jobs){
     const grpChk=el("input");grpChk.type="checkbox";grpChk.className="group-check";
     grpChk.checked=group.every(j=>selectedJobIds.has(j.id));
     grpChk.setAttribute("aria-label",`Select group (${group.length} tracks)`);
-    grpChk.onchange=()=>{for(const j of group){if(grpChk.checked)selectedJobIds.add(j.id);else selectedJobIds.delete(j.id);}refreshJobs(true);};
+    grpChk.onchange=()=>{for(const j of group){if(grpChk.checked){selectedJobIds.add(j.id);selectedJobStates.set(j.id,j.state);}else{selectedJobIds.delete(j.id);selectedJobStates.delete(j.id);}}updateSelectionCheckboxes();updateBatchButtons();};
     const title=readableJobTitle(group[0].request||{},group[0].progress,"Batch download");
     left.append(grpChk,el("strong",title),el("span",`${group.length} tracks`,"pill"));
     head.append(left);
@@ -2001,12 +2024,33 @@ function restoreQueueFocus(token){
   const target=document.querySelector(`#queue [data-job-id="${CSS.escape(token.jobId)}"][data-role="${CSS.escape(token.role)}"]`);
   if(target&&typeof target.focus==="function")target.focus({preventScroll:true});
 }
-let queueTab="all",queuePage=1,queuePageSize=50,queueQuery="";
+let queueTab="all",queuePage=1,queuePageSize=50,queueQuery="",queueSearchTimer=null;
 function jobMatchesQuery(job, q){
   if(!q)return true;
   const req=job.request||{};
   const hay=[readableJobTitle(req,job.progress,job.track_id),req.artist,req.album,req.url,job.state,job.error,job.track_id].filter(Boolean).join(" ").toLowerCase();
   return hay.includes(q);
+}
+function updateQueueStatusBanner(st){
+  const banner=$("queue-status-banner");
+  if(!banner)return;
+  if(!st){banner.classList.add("hidden");banner.textContent="";return;}
+  const msgs=[];
+  if(st.quiet_hours_paused){
+    msgs.push("Quiet Hours is active — queued downloads are paused until Quiet Hours ends.");
+  }
+  if(st.worker_alive===false){
+    msgs.push("Background queue worker is not running. Restart the service if downloads do not start.");
+  }else if(st.last_worker_error){
+    msgs.push(`Worker recovered from error: ${st.last_worker_error}`);
+  }
+  if(!msgs.length){
+    banner.classList.add("hidden");
+    banner.textContent="";
+  }else{
+    banner.textContent=msgs.join(" ");
+    banner.classList.remove("hidden");
+  }
 }
 for(const btn of document.querySelectorAll("#queue-tabs [data-qtab]")){
   btn.onclick=()=>{
@@ -2020,13 +2064,59 @@ for(const btn of document.querySelectorAll("#queue-tabs [data-qtab]")){
     refreshJobs(true);
   };
 }
-$("queue-search").oninput=()=>{queueQuery=$("queue-search").value.trim().toLowerCase();queuePage=1;refreshJobs(true);};
+$("queue-search").oninput=()=>{
+  queueQuery=$("queue-search").value.trim().toLowerCase();
+  clearTimeout(queueSearchTimer);
+  queueSearchTimer=setTimeout(()=>{queuePage=1;refreshJobs(true);},200);
+};
 $("queue-page-size").onchange=()=>{queuePageSize=Number($("queue-page-size").value||0);queuePage=1;refreshJobs(true);};
 $("queue-prev").onclick=()=>{if(queuePage>1){queuePage--;refreshJobs(true);}};
 $("queue-next").onclick=()=>{queuePage++;refreshJobs(true);};
-$("queue-select-all").onclick=()=>{const visible=cachedJobs.filter(j=>jobMatchesQuery(j,queueQuery));for(const j of visible)selectedJobIds.add(j.id);refreshJobs(true);};
-$("queue-select-errors").onclick=()=>{selectedJobIds.clear();for(const j of cachedJobs){if(["failed","skipped","cancelled"].includes(j.state)&&jobMatchesQuery(j,queueQuery))selectedJobIds.add(j.id);}refreshJobs(true);};
-$("queue-clear-sel").onclick=()=>{selectedJobIds.clear();refreshJobs(true);};
+$("queue-select-all").onclick=async()=>{
+  const tabTotal=Number(lastQueueCounts[queueTab]??cachedJobs.length);
+  if(tabTotal>cachedJobs.length){
+    try{
+      const params=new URLSearchParams({tab:queueTab});
+      if(queueQuery)params.set("q",queueQuery);
+      const res=await api(`/api/jobs/ids?${params.toString()}`);
+      for(const id of res.ids||[]){
+        selectedJobIds.add(id);
+        if(res.states?.[id])selectedJobStates.set(id,res.states[id]);
+      }
+    }catch(e){showToast(`Select all failed: ${extractErrorMessage(e)}`);return;}
+  }else{
+    for(const j of cachedJobs){selectedJobIds.add(j.id);selectedJobStates.set(j.id,j.state);}
+  }
+  updateSelectionCheckboxes();
+  updateBatchButtons();
+};
+$("queue-select-errors").onclick=async()=>{
+  selectedJobIds.clear();
+  selectedJobStates.clear();
+  const errTotal=Number(lastQueueCounts.errors??0);
+  const loadedErrs=cachedJobs.filter(j=>["failed","skipped","cancelled"].includes(j.state));
+  if(errTotal>loadedErrs.length){
+    try{
+      const params=new URLSearchParams({tab:"errors"});
+      if(queueQuery)params.set("q",queueQuery);
+      const res=await api(`/api/jobs/ids?${params.toString()}`);
+      for(const id of res.ids||[]){
+        selectedJobIds.add(id);
+        if(res.states?.[id])selectedJobStates.set(id,res.states[id]);
+      }
+    }catch(e){showToast(`Select errors failed: ${extractErrorMessage(e)}`);return;}
+  }else{
+    for(const j of loadedErrs){selectedJobIds.add(j.id);selectedJobStates.set(j.id,j.state);}
+  }
+  updateSelectionCheckboxes();
+  updateBatchButtons();
+};
+$("queue-clear-sel").onclick=()=>{
+  selectedJobIds.clear();
+  selectedJobStates.clear();
+  updateSelectionCheckboxes();
+  updateBatchButtons();
+};
 async function postJobBatch(path, ids){
   let updated=0;
   for(let i=0;i<ids.length;i+=500){
@@ -2036,108 +2126,121 @@ async function postJobBatch(path, ids){
   return updated;
 }
 $("queue-batch-delete").onclick=async()=>{
-  const ids=cachedJobs.filter(j=>selectedJobIds.has(j.id)&&j.state!=="running").map(j=>j.id);
+  const ids=[...selectedJobIds].filter(id=>selectedJobStates.get(id)!=="running");
   if(!ids.length)return;
-  try{const updated=await postJobBatch("/api/jobs/batch-delete",ids);for(const id of ids)selectedJobIds.delete(id);showToast(`Deleted ${updated||ids.length} job(s).`);refreshJobs(true);}
+  try{const updated=await postJobBatch("/api/jobs/batch-delete",ids);for(const id of ids){selectedJobIds.delete(id);selectedJobStates.delete(id);}showToast(`Deleted ${updated||ids.length} job(s).`);refreshJobs(true);}
   catch(e){showToast(`Batch delete failed: ${extractErrorMessage(e)}`);}
 };
 $("queue-batch-cancel").onclick=async()=>{
-  const ids=cachedJobs.filter(j=>selectedJobIds.has(j.id)&&["pending","running","retry_waiting"].includes(j.state)).map(j=>j.id);
+  const ids=[...selectedJobIds].filter(id=>["pending","running","retry_waiting"].includes(selectedJobStates.get(id)));
   if(!ids.length)return;
-  try{const updated=await postJobBatch("/api/jobs/batch-cancel",ids);showToast(`Cancelled ${updated||ids.length} job(s).`);refreshJobs();}
+  try{const updated=await postJobBatch("/api/jobs/batch-cancel",ids);showToast(`Cancelled ${updated||ids.length} job(s).`);refreshJobs(true);}
   catch(e){showToast(`Batch cancel failed: ${extractErrorMessage(e)}`);}
 };
 $("queue-batch-retry").onclick=async()=>{
-  const ids=cachedJobs.filter(j=>selectedJobIds.has(j.id)&&["failed","skipped","cancelled"].includes(j.state)).map(j=>j.id);
+  const ids=[...selectedJobIds].filter(id=>["failed","skipped","cancelled"].includes(selectedJobStates.get(id)));
   if(!ids.length)return;
-  try{const updated=await postJobBatch("/api/jobs/batch-retry",ids);showToast(`Re-queued ${updated} job(s).`);refreshJobs();}
+  try{const updated=await postJobBatch("/api/jobs/batch-retry",ids);showToast(`Re-queued ${updated} job(s).`);refreshJobs(true);}
   catch(e){showToast(`Batch retry failed: ${extractErrorMessage(e)}`);}
 };
 $("refresh-queue").onclick=()=>refreshJobs(true);
-let lastCompletedCount=-1;
+let lastCompletedCount=-1,jobsRefreshInFlight=false,jobsRefreshPendingForce=false;
 async function refreshJobs(forceRender=false){
+  if(jobsRefreshInFlight){
+    if(forceRender)jobsRefreshPendingForce=true;
+    return;
+  }
+  jobsRefreshInFlight=true;
   try{
-    const {jobs}=await api("/api/jobs?limit=0");
-    cachedJobs=jobs;
-    const completeCount=jobs.filter(j=>j.state==="complete").length;
+    const offset=queuePageSize>0?(queuePage-1)*queuePageSize:0;
+    const params=new URLSearchParams({tab:queueTab,limit:String(queuePageSize),offset:String(offset),compact:"1"});
+    if(queueQuery)params.set("q",queueQuery);
+    let data=await api(`/api/jobs?${params.toString()}`);
+    if(queuePage>1&&!(data.jobs||[]).length&&!(data.error_jobs||[]).length&&Number(data.total||0)>0){
+      const maxPage=queuePageSize>0?Math.max(1,Math.ceil(Math.max(data.main_total||0,data.error_total||0,data.total||0)/queuePageSize)):1;
+      queuePage=Math.min(queuePage,maxPage);
+      params.set("offset",String(queuePageSize>0?(queuePage-1)*queuePageSize:0));
+      data=await api(`/api/jobs?${params.toString()}`);
+    }
+    const jobs=data.jobs||[];
+    const errorJobs=data.error_jobs||[];
+    cachedJobs=[...jobs,...errorJobs];
+    for(const j of cachedJobs)selectedJobStates.set(j.id,j.state);
+    const counts=data.counts||{all:cachedJobs.length,downloading:0,queued:0,waiting:0,complete:0,errors:0};
+    lastQueueCounts=counts;
+    const completeCount=Number(data.complete_count??counts.complete??0);
     if(lastCompletedCount>=0&&completeCount!==lastCompletedCount)refreshCatalogStatus();
     lastCompletedCount=completeCount;
-    const validIds=new Set(jobs.map(j=>j.id));
-    for(const id of [...selectedJobIds])if(!validIds.has(id))selectedJobIds.delete(id);
-    const activeCount=jobs.filter(j=>["pending","running","retry_waiting"].includes(j.state)).length;
+    const activeCount=Number(data.active_count??(counts.downloading+counts.queued+counts.waiting));
     const badge=$("queue-badge");badge.textContent=String(activeCount);badge.classList.toggle("hidden",!activeCount);
-    const snap=JSON.stringify(jobs);
+    updateQueueStatusBanner(data.queue_status);
+    const snap=JSON.stringify({jobs,errorJobs,counts,queue_status:data.queue_status});
     if(!forceRender&&snap===lastJobsSnapshot){updateBatchButtons();return;}
     lastJobsSnapshot=snap;
     const focusToken=captureQueueFocus();
-    const filtered=jobs.filter(j=>jobMatchesQuery(j,queueQuery));
-    const {downloading:downloadingAll,queued:queuedAll,waiting:waitingAll,complete:historyAll,errors:errorsAll}=partitionQueueJobs(filtered);
-    const counts={all:filtered.length,downloading:downloadingAll.length,queued:queuedAll.length,waiting:waitingAll.length,complete:historyAll.length,errors:errorsAll.length};
     const tabLabels={all:"All",downloading:"Downloading",queued:"Queued",waiting:"Waiting to retry",complete:"Completed",errors:"Error & Skipped"};
     for(const b of document.querySelectorAll("#queue-tabs [data-qtab]")){
       const k=b.dataset.qtab;b.textContent=`${tabLabels[k]} (${counts[k]??0})`;
     }
-    const paginate=list=>{
-      if(!queuePageSize||queuePageSize<=0)return {slice:list,pages:1};
-      const pages=Math.max(1,Math.ceil(list.length/queuePageSize));
-      queuePage=Math.min(Math.max(1,queuePage),pages);
-      const start=(queuePage-1)*queuePageSize;
-      return {slice:list.slice(start,start+queuePageSize),pages};
-    };
     const root=$("job-list"),errRoot=$("error-job-list"),errHead=$("queue-error-heading"),pager=$("queue-pager");
     if(queueTab==="all"){
       root.classList.remove("hidden");errRoot.classList.remove("hidden");errHead.classList.remove("hidden");
-      const mainAll=[...downloadingAll,...queuedAll,...historyAll];
-      const {slice:mainSlice,pages:mainPages}=paginate(mainAll);
-      const downloadingJobs=mainSlice.filter(isDownloadingJob);
-      const queuedJobs=mainSlice.filter(isQueuedJob);
-      const historyJobs=mainSlice.filter(j=>j.state==="complete");
+      const downloadingJobs=jobs.filter(isDownloadingJob);
+      const queuedJobs=jobs.filter(isQueuedJob);
+      const historyJobs=jobs.filter(j=>j.state==="complete");
       const mainNodes=[];
       const dlHead=el("div",undefined,"queue-section-head");
-      dlHead.append(el("h3","Downloading"),el("span",`${downloadingAll.length}`,downloadingAll.length?"pill ok":"pill"));
+      dlHead.append(el("h3","Downloading"),el("span",`${counts.downloading}`,counts.downloading?"pill ok":"pill"));
       mainNodes.push(dlHead,...(downloadingJobs.length?renderGroupedJobs(downloadingJobs):[el("div","No downloads currently in progress.","subtle")]));
       const queuedHead=el("div",undefined,"queue-section-head");
-      queuedHead.append(el("h3","Active / Queued"),el("span",`${queuedAll.length}`,"pill"));
+      queuedHead.append(el("h3","Active / Queued"),el("span",`${counts.queued}`,"pill"));
       mainNodes.push(queuedHead,...(queuedJobs.length?renderGroupedJobs(queuedJobs):[el("div","No queued downloads.","subtle")]));
       const histHead=el("div",undefined,"queue-section-head");
-      histHead.append(el("h3","History"),el("span",`${historyAll.length}`,"pill"));
+      histHead.append(el("h3","History"),el("span",`${counts.complete}`,"pill"));
       mainNodes.push(histHead,...(historyJobs.length?renderGroupedJobs(historyJobs):[el("div","No completed downloads yet.","subtle")]));
       root.replaceChildren(...mainNodes);
-      const {slice:errSlice,pages:errPages}=paginate(waitingAll.concat(errorsAll));
-      const waitingRetryJobs=errSlice.filter(isRetryWaiting);
-      const terminalErrJobs=errSlice.filter(j=>["failed","skipped","cancelled"].includes(j.state));
+      const waitingRetryJobs=errorJobs.filter(isRetryWaiting);
+      const terminalErrJobs=errorJobs.filter(j=>["failed","skipped","cancelled"].includes(j.state));
       const errNodes=[];
       if(waitingRetryJobs.length){
         const waitHead=el("div",undefined,"queue-section-head");
-        waitHead.append(el("h3","Waiting to retry"),el("span",`${waitingAll.length}`,"pill warn"));
+        waitHead.append(el("h3","Waiting to retry"),el("span",`${counts.waiting}`,"pill warn"));
         errNodes.push(waitHead,...renderGroupedJobs(waitingRetryJobs));
       }
       const termHead=el("div",undefined,"queue-section-head");
-      termHead.append(el("h3","Error / Skipped / Cancelled"),el("span",`${errorsAll.length}`,"pill"));
+      termHead.append(el("h3","Error / Skipped / Cancelled"),el("span",`${counts.errors}`,"pill"));
       errNodes.push(termHead,...(terminalErrJobs.length?renderGroupedJobs(terminalErrJobs):[el("div","No error or skipped songs.","subtle")]));
       errRoot.replaceChildren(...errNodes);
+      const mainPages=queuePageSize>0?Math.max(1,Math.ceil(Number(data.main_total||0)/queuePageSize)):1;
+      const errPages=queuePageSize>0?Math.max(1,Math.ceil(Number(data.error_total||0)/queuePageSize)):1;
       const totalPages=Math.max(mainPages,errPages);
       pager.classList.toggle("hidden",totalPages<=1);
-      $("queue-page-info").textContent=`Page ${queuePage} of ${totalPages} (${filtered.length} total)`;
+      $("queue-page-info").textContent=`Page ${queuePage} of ${totalPages} (${counts.all} total)`;
       $("queue-prev").disabled=queuePage<=1;$("queue-next").disabled=queuePage>=totalPages;
     }else{
-      const map={downloading:downloadingAll,queued:queuedAll,waiting:waitingAll,complete:historyAll,errors:errorsAll};
-      const targetList=map[queueTab]||[];
-      const {slice,pages}=paginate(targetList);
+      const targetTotal=Number(data.total??jobs.length);
+      const pages=queuePageSize>0?Math.max(1,Math.ceil(targetTotal/queuePageSize)):1;
       if(queueTab==="waiting"||queueTab==="errors"){
         root.classList.add("hidden");errHead.classList.add("hidden");errRoot.classList.remove("hidden");
-        errRoot.replaceChildren(...(slice.length?renderGroupedJobs(slice):[el("div","No matching jobs.","subtle")]));
+        errRoot.replaceChildren(...(jobs.length?renderGroupedJobs(jobs):[el("div","No matching jobs.","subtle")]));
       }else{
         root.classList.remove("hidden");errHead.classList.add("hidden");errRoot.classList.add("hidden");
-        root.replaceChildren(...(slice.length?renderGroupedJobs(slice):[el("div","No matching jobs.","subtle")]));
+        root.replaceChildren(...(jobs.length?renderGroupedJobs(jobs):[el("div","No matching jobs.","subtle")]));
       }
       pager.classList.toggle("hidden",pages<=1);
-      $("queue-page-info").textContent=`Page ${queuePage} of ${pages} (${targetList.length} total)`;
+      $("queue-page-info").textContent=`Page ${queuePage} of ${pages} (${targetTotal} total)`;
       $("queue-prev").disabled=queuePage<=1;$("queue-next").disabled=queuePage>=pages;
     }
     updateBatchButtons();
     restoreQueueFocus(focusToken);
   }catch(e){$("job-list").textContent=e.message;}
+  finally{
+    jobsRefreshInFlight=false;
+    if(jobsRefreshPendingForce){
+      jobsRefreshPendingForce=false;
+      refreshJobs(true);
+    }
+  }
 }
 setInterval(()=>{
   for(const node of document.querySelectorAll("[data-retry-at]")){
@@ -2632,9 +2735,9 @@ $("apple-2fa-form").onsubmit=async e=>{
     $("apple-2fa-code").value="";refreshWrapperAuth();
   }catch(err){$("apple-auth-error").textContent=err.message;$("apple-auth-error").classList.remove("hidden");}
 };
-async function refreshHealth(){try{const h=await api("/api/health");const text=h.music_mount_available?"/music ready":"/music unavailable";const cls=h.music_mount_available?"pill ok":"pill error";$("mount-status").textContent=text;$("mount-status").className=cls;if($("readiness-mount")){$("readiness-mount").textContent=text;$("readiness-mount").className=cls;}}catch(e){$("mount-status").textContent=e.message;}}
+async function refreshHealth(){try{const h=await api("/api/health");const text=h.music_mount_available?"/music ready":"/music unavailable";const cls=h.music_mount_available?"pill ok":"pill error";$("mount-status").textContent=text;$("mount-status").className=cls;if($("readiness-mount")){$("readiness-mount").textContent=text;$("readiness-mount").className=cls;}if(typeof h.pending_jobs==="number"){const badge=$("queue-badge");badge.textContent=String(h.pending_jobs);badge.classList.toggle("hidden",!h.pending_jobs);}if($("queue")?.classList.contains("active"))updateQueueStatusBanner(h);}catch(e){$("mount-status").textContent=e.message;}}
 $("favorite-status").textContent="Favorite Songs remains unavailable unless Apple exposes a verifiable account resource; title matching is intentionally not used.";
-refreshHealth();loadSettings().then(refreshWrapperAuth);loadFavorites();loadProfiles();refreshJobs();loadSuggestions();refreshCatalogStatus();setInterval(()=>{refreshHealth();refreshWrapperAuth();refreshJobs();if($("watchlists").classList.contains("active"))refreshWatches();},3000);
+refreshHealth();loadSettings().then(refreshWrapperAuth);loadFavorites();loadProfiles();refreshJobs();loadSuggestions();refreshCatalogStatus();setInterval(()=>{refreshHealth();refreshWrapperAuth();if($("queue").classList.contains("active")&&document.visibilityState!=="hidden")refreshJobs();if($("watchlists").classList.contains("active"))refreshWatches();},3000);
 </script>
 </body>
 </html>

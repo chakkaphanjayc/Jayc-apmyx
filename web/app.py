@@ -371,6 +371,7 @@ def health():
         "music_mount": str(root),
         "music_mount_available": root.is_dir() and os.access(root, os.W_OK),
         "pending_jobs": service.store.pending_count(),
+        **service.health_status(),
     }
 
 
@@ -800,7 +801,7 @@ def _default_max_attempts() -> int:
         return 3
 
 
-def _enrich_job(record: dict, default_max: int | None = None) -> dict:
+def _enrich_job(record: dict, default_max: int | None = None, compact: bool = False) -> dict:
     if default_max is None:
         default_max = _default_max_attempts()
     request = record.get("request") or {}
@@ -815,15 +816,82 @@ def _enrich_job(record: dict, default_max: int | None = None) -> dict:
     record.setdefault("requested_quality", request.get("quality"))
     record.setdefault("actual_quality", None)
     record.setdefault("downgraded_from", None)
-    _redact_settings(request.get("settings"))
+    if compact:
+        compact_req = {
+            k: request[k]
+            for k in (
+                "url",
+                "title",
+                "name",
+                "artist",
+                "album",
+                "artwork_url",
+                "quality",
+                "operation",
+                "profile_id",
+                "profile_name",
+            )
+            if k in request
+        }
+        record["request"] = compact_req
+        err_details = record.get("error_details")
+        if isinstance(err_details, dict):
+            has_details = bool(err_details.get("details") or err_details.get("raw_message"))
+            record["error_details"] = {
+                k: err_details[k]
+                for k in ("message", "code", "type", "stage", "retryable", "attempt", "timestamp")
+                if k in err_details
+            }
+            if has_details:
+                record["error_details"]["has_details"] = True
+        record["_compact"] = True
+    else:
+        _redact_settings(request.get("settings"))
     return record
 
 
 @app.get("/api/jobs", dependencies=[Depends(require_login)])
-def jobs(limit: int = 0):
+def jobs(
+    limit: int = 0,
+    offset: int = 0,
+    tab: str | None = None,
+    q: str | None = None,
+    compact: bool = False,
+):
     default_max = _default_max_attempts()
-    records = [_enrich_job(record, default_max) for record in service.store.list_jobs(limit=limit)]
-    return {"jobs": records, "total": len(records)}
+    if tab is None and q is None and offset == 0 and not compact:
+        records = [_enrich_job(record, default_max) for record in service.store.list_jobs(limit=limit)]
+        return {"jobs": records, "total": len(records)}
+    res = service.store.query_jobs(limit=limit, offset=offset, tab=tab or "all", query=q)
+    counts = res["counts"]
+    return {
+        "jobs": [_enrich_job(r, default_max, compact=compact) for r in res["jobs"]],
+        "error_jobs": [_enrich_job(r, default_max, compact=compact) for r in res["error_jobs"]],
+        "total": res["total"],
+        "main_total": res["main_total"],
+        "error_total": res["error_total"],
+        "counts": counts,
+        "active_count": counts["downloading"] + counts["queued"] + counts["waiting"],
+        "complete_count": counts["complete"],
+        "queue_status": service.health_status(),
+    }
+
+
+@app.get("/api/jobs/ids", dependencies=[Depends(require_login)])
+def job_ids(tab: str = "all", q: str | None = None):
+    pairs = service.store.list_job_ids(tab=tab, query=q)
+    return {
+        "ids": [jid for jid, _ in pairs],
+        "states": {jid: state for jid, state in pairs},
+    }
+
+
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(require_login)])
+def get_job(job_id: str):
+    job = service.store.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found.")
+    return _enrich_job(job)
 
 
 @app.post("/api/jobs/batch-paste", dependencies=[Depends(require_login)])
@@ -912,7 +980,7 @@ def batch_retry_jobs(body: BatchJobsRequest):
     if retried:
         service.wake()
     default_max = _default_max_attempts()
-    jobs_by_id = {job["id"]: job for job in service.store.list_jobs(limit=0)}
+    jobs_by_id = {job["id"]: job for job in service.store.get_jobs_by_ids(unique_ids)}
     updated_jobs = [
         _enrich_job(jobs_by_id[job_id], default_max)
         for job_id in unique_ids
@@ -937,7 +1005,7 @@ def batch_cancel_jobs(body: BatchJobsRequest):
         else:
             skipped.append(job_id)
     default_max = _default_max_attempts()
-    jobs_by_id = {job["id"]: job for job in service.store.list_jobs(limit=0)}
+    jobs_by_id = {job["id"]: job for job in service.store.get_jobs_by_ids(unique_ids)}
     updated_jobs = [
         _enrich_job(jobs_by_id[job_id], default_max)
         for job_id in unique_ids

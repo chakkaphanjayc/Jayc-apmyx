@@ -427,6 +427,64 @@ class WatchStoreTests(unittest.TestCase):
             ).fetchone()["delivered"]
         self.assertEqual(delivered, 1002.0)
 
+    def test_get_job_direct_lookup_beyond_1000_jobs_and_get_jobs_by_ids(self):
+        created_ids = []
+        for idx in range(1050):
+            jid = self.store.enqueue(
+                {"url": f"https://music.apple.com/us/song/s/{idx}", "quality": "ALAC"},
+                dedupe_key=f"bulk-lookup-{idx}",
+            )
+            created_ids.append(jid)
+        oldest = self.store.get_job(created_ids[0])
+        self.assertIsNotNone(oldest)
+        self.assertEqual(oldest["id"], created_ids[0])
+        self.assertIsNone(self.store.get_job("nonexistent-id"))
+
+        # Test >500 IDs chunking in get_jobs_by_ids
+        subset = created_ids[:600] + ["missing-id"]
+        fetched = self.store.get_jobs_by_ids(subset)
+        self.assertEqual(len(fetched), 600)
+        self.assertEqual([j["id"] for j in fetched], created_ids[:600])
+
+    def test_query_jobs_pagination_counts_search_and_ids(self):
+        j_run = self.store.enqueue({"url": "https://music.apple.com/us/song/r/1", "title": "Running Track", "artist": "Alpha"}, dedupe_key="q-1")
+        self.store.claim_job()
+
+        j_q1 = self.store.enqueue({"url": "https://music.apple.com/us/song/q/2", "title": "Queued One", "artist": "Beta"}, dedupe_key="q-2")
+        j_q2 = self.store.enqueue({"url": "https://music.apple.com/us/song/q/3", "title": "Queued Two", "artist": "Alpha"}, dedupe_key="q-3")
+
+        j_wait = self.store.enqueue({"url": "https://music.apple.com/us/song/w/4", "title": "Waiting Song"}, dedupe_key="q-4")
+        with self.store.connect() as db:
+            db.execute("UPDATE jobs SET attempts=1, available_at=? WHERE id=?", (time.time() + 1000, j_wait))
+
+        j_done = self.store.enqueue({"url": "https://music.apple.com/us/song/c/5", "title": "Done Song"}, dedupe_key="q-5")
+        with self.store.connect() as db:
+            db.execute("UPDATE jobs SET state='complete' WHERE id=?", (j_done,))
+
+        j_err = self.store.enqueue({"url": "https://music.apple.com/us/song/e/6", "title": "Broken Song"}, dedupe_key="q-6")
+        self.store.finish_job(j_err, False, "404 not found", retryable=False)
+
+        counts = self.store.job_counts()
+        self.assertEqual(counts, {"all": 6, "downloading": 1, "queued": 2, "waiting": 1, "complete": 1, "errors": 1})
+
+        page_all = self.store.query_jobs(limit=2, offset=0, tab="all")
+        self.assertEqual(len(page_all["jobs"]), 2)
+        self.assertEqual(page_all["jobs"][0]["id"], j_run)
+        self.assertEqual(len(page_all["error_jobs"]), 2)
+        self.assertEqual(page_all["main_total"], 4)
+        self.assertEqual(page_all["error_total"], 2)
+
+        page_q = self.store.query_jobs(limit=1, offset=1, tab="queued")
+        self.assertEqual(len(page_q["jobs"]), 1)
+        self.assertEqual(page_q["total"], 2)
+
+        search = self.store.query_jobs(limit=10, offset=0, tab="all", query="alpha")
+        self.assertEqual(search["counts"]["all"], 2)
+        self.assertEqual({j["id"] for j in search["jobs"]}, {j_run, j_q2})
+
+        err_ids = self.store.list_job_ids(tab="errors")
+        self.assertEqual(err_ids, [(j_err, "failed")])
+
 
 if __name__ == "__main__":
     unittest.main()

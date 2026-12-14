@@ -290,7 +290,18 @@ def http_json(url, path, headers=None):
 def terminate_tree(process):
     if process.poll() is not None:
         return
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        try:
+            process.terminate()
+            process.wait(timeout=2)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        return
 
     try:
         parent = psutil.Process(process.pid)

@@ -851,6 +851,35 @@ class Store:
                 (time.time(), job_id),
             ).rowcount == 1
 
+    @staticmethod
+    def _job_row(row):
+        item = dict(row)
+        item["request"] = json.loads(item.pop("request_json"))
+        raw_details = item.pop("error_details_json", None)
+        if raw_details:
+            try:
+                item["error_details"] = json.loads(raw_details)
+            except ValueError:
+                item["error_details"] = None
+        else:
+            item["error_details"] = None
+        raw_result_details = item.pop("result_details_json", None)
+        result_details = None
+        if raw_result_details:
+            try:
+                result_details = json.loads(raw_result_details)
+            except ValueError:
+                result_details = None
+        item["requested_quality"] = (
+            (result_details or {}).get("requested_quality")
+            or item["request"].get("quality")
+        )
+        item["actual_quality"] = (result_details or {}).get("actual_quality")
+        item["downgraded_from"] = (result_details or {}).get("downgraded_from")
+        item["result_details"] = result_details
+        item["already_exists"] = bool((result_details or {}).get("already_exists"))
+        return item
+
     def list_jobs(self, limit=100):
         with self.connect() as db:
             if limit is None or int(limit) <= 0:
@@ -861,38 +890,227 @@ class Store:
                 rows = db.execute(
                     "SELECT * FROM jobs ORDER BY created DESC LIMIT ?", (int(limit),)
                 ).fetchall()
-            result = []
-            for row in rows:
-                item = dict(row)
-                item["request"] = json.loads(item.pop("request_json"))
-                raw_details = item.pop("error_details_json", None)
-                if raw_details:
-                    try:
-                        item["error_details"] = json.loads(raw_details)
-                    except ValueError:
-                        item["error_details"] = None
-                else:
-                    item["error_details"] = None
-                raw_result_details = item.pop("result_details_json", None)
-                result_details = None
-                if raw_result_details:
-                    try:
-                        result_details = json.loads(raw_result_details)
-                    except ValueError:
-                        result_details = None
-                item["requested_quality"] = (
-                    (result_details or {}).get("requested_quality")
-                    or item["request"].get("quality")
-                )
-                item["actual_quality"] = (result_details or {}).get("actual_quality")
-                item["downgraded_from"] = (result_details or {}).get("downgraded_from")
-                item["result_details"] = result_details
-                item["already_exists"] = bool((result_details or {}).get("already_exists"))
-                result.append(item)
-            return result
+            return [self._job_row(row) for row in rows]
 
     def get_job(self, job_id):
-        return next((job for job in self.list_jobs(1000) if job["id"] == job_id), None)
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            return self._job_row(row) if row else None
+
+    def get_jobs_by_ids(self, job_ids):
+        unique_ids = list(dict.fromkeys(job_ids or ()))
+        if not unique_ids:
+            return []
+        by_id = {}
+        with self.connect() as db:
+            for start in range(0, len(unique_ids), 500):
+                chunk = unique_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    f"SELECT * FROM jobs WHERE id IN ({placeholders})", chunk
+                ).fetchall()
+                for row in rows:
+                    item = self._job_row(row)
+                    by_id[item["id"]] = item
+        return [by_id[jid] for jid in unique_ids if jid in by_id]
+
+    @staticmethod
+    def _job_matches_query(item, q_lower):
+        req = item.get("request") or {}
+        parts = (
+            req.get("title"),
+            req.get("name"),
+            req.get("artist"),
+            req.get("album"),
+            req.get("url"),
+            item.get("state"),
+            item.get("error"),
+            item.get("track_id"),
+        )
+        hay = " ".join(str(p) for p in parts if p).lower()
+        return q_lower in hay
+
+    @staticmethod
+    def _tab_where(tab):
+        if tab == "downloading":
+            return "state='running'"
+        if tab == "queued":
+            return "state='pending' AND attempts=0"
+        if tab == "waiting":
+            return "(state='retry_waiting' OR (state='pending' AND attempts>0))"
+        if tab == "complete":
+            return "state='complete'"
+        if tab == "errors":
+            return "state IN ('failed','skipped','cancelled')"
+        return None
+
+    def job_counts(self):
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT
+                       COUNT(*) AS all_count,
+                       COALESCE(SUM(CASE WHEN state='running' THEN 1 ELSE 0 END), 0) AS downloading_count,
+                       COALESCE(SUM(CASE WHEN state='pending' AND attempts=0 THEN 1 ELSE 0 END), 0) AS queued_count,
+                       COALESCE(SUM(CASE WHEN state='retry_waiting' OR (state='pending' AND attempts>0) THEN 1 ELSE 0 END), 0) AS waiting_count,
+                       COALESCE(SUM(CASE WHEN state='complete' THEN 1 ELSE 0 END), 0) AS complete_count,
+                       COALESCE(SUM(CASE WHEN state IN ('failed','skipped','cancelled') THEN 1 ELSE 0 END), 0) AS errors_count
+                   FROM jobs"""
+            ).fetchone()
+            return {
+                "all": int(row["all_count"] or 0),
+                "downloading": int(row["downloading_count"] or 0),
+                "queued": int(row["queued_count"] or 0),
+                "waiting": int(row["waiting_count"] or 0),
+                "complete": int(row["complete_count"] or 0),
+                "errors": int(row["errors_count"] or 0),
+            }
+
+    def query_jobs(self, limit=50, offset=0, tab="all", query=None):
+        clean_tab = tab if tab in {"all", "downloading", "queued", "waiting", "complete", "errors"} else "all"
+        clean_limit = max(0, int(limit or 0))
+        clean_offset = max(0, int(offset or 0))
+        q_lower = (query or "").strip().lower()
+
+        if q_lower:
+            with self.connect() as db:
+                rows = db.execute("SELECT * FROM jobs ORDER BY created DESC").fetchall()
+            matched = []
+            for row in rows:
+                item = self._job_row(row)
+                if self._job_matches_query(item, q_lower):
+                    matched.append(item)
+            downloading = [j for j in matched if j["state"] == "running"]
+            queued = [j for j in matched if j["state"] == "pending" and int(j.get("attempts") or 0) == 0]
+            waiting = [j for j in matched if j["state"] == "retry_waiting" or (j["state"] == "pending" and int(j.get("attempts") or 0) > 0)]
+            complete = [j for j in matched if j["state"] == "complete"]
+            errors = [j for j in matched if j["state"] in {"failed", "skipped", "cancelled"}]
+            counts = {
+                "all": len(matched),
+                "downloading": len(downloading),
+                "queued": len(queued),
+                "waiting": len(waiting),
+                "complete": len(complete),
+                "errors": len(errors),
+            }
+            if clean_tab == "all":
+                main_all = downloading + queued + complete
+                err_all = waiting + errors
+                jobs_slice = main_all[clean_offset:clean_offset + clean_limit] if clean_limit > 0 else main_all[clean_offset:]
+                err_slice = err_all[clean_offset:clean_offset + clean_limit] if clean_limit > 0 else err_all[clean_offset:]
+                return {
+                    "jobs": jobs_slice,
+                    "error_jobs": err_slice,
+                    "counts": counts,
+                    "main_total": len(main_all),
+                    "error_total": len(err_all),
+                    "total": counts["all"],
+                }
+            bucket_map = {
+                "downloading": downloading,
+                "queued": queued,
+                "waiting": waiting,
+                "complete": complete,
+                "errors": errors,
+            }
+            bucket = bucket_map[clean_tab]
+            jobs_slice = bucket[clean_offset:clean_offset + clean_limit] if clean_limit > 0 else bucket[clean_offset:]
+            return {
+                "jobs": jobs_slice,
+                "error_jobs": [],
+                "counts": counts,
+                "main_total": len(bucket) if clean_tab in {"downloading", "queued", "complete"} else 0,
+                "error_total": len(bucket) if clean_tab in {"waiting", "errors"} else 0,
+                "total": len(bucket),
+            }
+
+        counts = self.job_counts()
+        with self.connect() as db:
+            if clean_tab == "all":
+                main_where = "(state IN ('running','complete') OR (state='pending' AND attempts=0))"
+                main_order = "CASE WHEN state='running' THEN 0 WHEN state='pending' THEN 1 ELSE 2 END, created DESC"
+                err_where = "(state IN ('retry_waiting','failed','skipped','cancelled') OR (state='pending' AND attempts>0))"
+                err_order = "CASE WHEN state='retry_waiting' OR (state='pending' AND attempts>0) THEN 0 ELSE 1 END, created DESC"
+                if clean_limit > 0:
+                    main_rows = db.execute(
+                        f"SELECT * FROM jobs WHERE {main_where} ORDER BY {main_order} LIMIT ? OFFSET ?",
+                        (clean_limit, clean_offset),
+                    ).fetchall()
+                    err_rows = db.execute(
+                        f"SELECT * FROM jobs WHERE {err_where} ORDER BY {err_order} LIMIT ? OFFSET ?",
+                        (clean_limit, clean_offset),
+                    ).fetchall()
+                else:
+                    main_rows = db.execute(
+                        f"SELECT * FROM jobs WHERE {main_where} ORDER BY {main_order} LIMIT -1 OFFSET ?",
+                        (clean_offset,),
+                    ).fetchall()
+                    err_rows = db.execute(
+                        f"SELECT * FROM jobs WHERE {err_where} ORDER BY {err_order} LIMIT -1 OFFSET ?",
+                        (clean_offset,),
+                    ).fetchall()
+                return {
+                    "jobs": [self._job_row(r) for r in main_rows],
+                    "error_jobs": [self._job_row(r) for r in err_rows],
+                    "counts": counts,
+                    "main_total": counts["downloading"] + counts["queued"] + counts["complete"],
+                    "error_total": counts["waiting"] + counts["errors"],
+                    "total": counts["all"],
+                }
+
+            where = self._tab_where(clean_tab)
+            if clean_limit > 0:
+                rows = db.execute(
+                    f"SELECT * FROM jobs WHERE {where} ORDER BY created DESC LIMIT ? OFFSET ?",
+                    (clean_limit, clean_offset),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    f"SELECT * FROM jobs WHERE {where} ORDER BY created DESC LIMIT -1 OFFSET ?",
+                    (clean_offset,),
+                ).fetchall()
+            tab_total = counts[clean_tab]
+            return {
+                "jobs": [self._job_row(r) for r in rows],
+                "error_jobs": [],
+                "counts": counts,
+                "main_total": tab_total if clean_tab in {"downloading", "queued", "complete"} else 0,
+                "error_total": tab_total if clean_tab in {"waiting", "errors"} else 0,
+                "total": tab_total,
+            }
+
+    def list_job_ids(self, tab="all", query=None):
+        clean_tab = tab if tab in {"all", "downloading", "queued", "waiting", "complete", "errors"} else "all"
+        q_lower = (query or "").strip().lower()
+        with self.connect() as db:
+            if q_lower:
+                rows = db.execute("SELECT id, track_id, state, error, attempts, request_json FROM jobs ORDER BY created DESC").fetchall()
+                result = []
+                for row in rows:
+                    item = {
+                        "id": row["id"],
+                        "track_id": row["track_id"],
+                        "state": row["state"],
+                        "error": row["error"],
+                        "attempts": row["attempts"],
+                        "request": json.loads(row["request_json"]),
+                    }
+                    if not self._job_matches_query(item, q_lower):
+                        continue
+                    if clean_tab == "downloading" and item["state"] != "running":
+                        continue
+                    if clean_tab == "queued" and not (item["state"] == "pending" and int(item["attempts"] or 0) == 0):
+                        continue
+                    if clean_tab == "waiting" and not (item["state"] == "retry_waiting" or (item["state"] == "pending" and int(item["attempts"] or 0) > 0)):
+                        continue
+                    if clean_tab == "complete" and item["state"] != "complete":
+                        continue
+                    if clean_tab == "errors" and item["state"] not in {"failed", "skipped", "cancelled"}:
+                        continue
+                    result.append((item["id"], item["state"]))
+                return result
+            where = self._tab_where(clean_tab)
+            sql = f"SELECT id, state FROM jobs WHERE {where} ORDER BY created DESC" if where else "SELECT id, state FROM jobs ORDER BY created DESC"
+            return [(row["id"], row["state"]) for row in db.execute(sql).fetchall()]
 
     def pending_count(self):
         with self.connect() as db:

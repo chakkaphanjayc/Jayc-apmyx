@@ -1,6 +1,8 @@
 import asyncio
+import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -213,6 +215,8 @@ class AutomationP2Tests(unittest.TestCase):
                     bridge_runner=lambda req: claimed.append(req) or {"artifacts": []},
                 )
                 job_id = service.store.enqueue({"url": "https://music.apple.com/us/song/1/1"})
+                with service.store.connect() as db:
+                    db.execute("UPDATE jobs SET available_at=? WHERE id=?", (in_night - 10, job_id))
                 # During quiet hours: job is NOT claimed
                 service._step(now=in_night)
                 self.assertEqual(claimed, [])
@@ -220,6 +224,10 @@ class AutomationP2Tests(unittest.TestCase):
 
                 # Outside quiet hours: job IS claimed
                 service._step(now=outside)
+                for _ in range(50):
+                    if claimed:
+                        break
+                    time.sleep(0.02)
                 self.assertEqual(len(claimed), 1)
 
     def test_overlapping_watch_scan_guard_prevents_concurrent_scans(self):
@@ -284,3 +292,191 @@ class AutomationP2Tests(unittest.TestCase):
             # Subsequent scan with no new tracks or errors should not fire notification
             service._scan_watch(store.get_watch(watch_id))
             self.assertEqual(len(notifications), 1)
+
+
+class LiveQueueResilienceTests(unittest.TestCase):
+    def test_worker_loop_survives_step_exception_and_recovers(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            root.mkdir()
+            state = Path(tmp) / "state"
+            state.mkdir()
+            audio = root / "ok.m4a"
+            audio.write_bytes(b"audio")
+            with patch.dict(os.environ, {"APMYX_DATA_DIR": str(state), "APMYX_MUSIC_DIR": str(root), "APMYX_REQUIRE_MOUNT": "0"}):
+                store = Store(state / "state.sqlite3")
+                done = threading.Event()
+
+                def runner(_req):
+                    done.set()
+                    return {"artifacts": [{"path": str(audio)}]}
+
+                service = WebService(store, bridge_runner=runner)
+                orig_step = service._step
+                calls = {"count": 0}
+
+                def flaky_step(now=None):
+                    calls["count"] += 1
+                    if calls["count"] == 1:
+                        raise RuntimeError("transient sqlite lock")
+                    return orig_step(now=now)
+
+                service._step = flaky_step
+                job_id = store.enqueue({"url": "https://music.apple.com/us/song/s/1"})
+                service.start()
+                try:
+                    self.assertTrue(done.wait(timeout=4))
+                    for _ in range(40):
+                        if store.job_state(job_id) == "complete":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(store.job_state(job_id), "complete")
+                    self.assertTrue(service.health_status()["worker_alive"])
+                    self.assertIsNone(service.health_status()["last_worker_error"])
+                finally:
+                    service.stop()
+
+    def test_blocking_watch_scan_does_not_starve_job_claims(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            root.mkdir()
+            state = Path(tmp) / "state"
+            state.mkdir()
+            audio = root / "track.m4a"
+            audio.write_bytes(b"audio")
+            with patch.dict(os.environ, {"APMYX_DATA_DIR": str(state), "APMYX_MUSIC_DIR": str(root), "APMYX_REQUIRE_MOUNT": "0"}):
+                store = Store(state / "state.sqlite3")
+                store.create_watch("https://music.apple.com/us/playlist/mix/pl.1", "catalog", "Slow Watch", 900, {})
+                watch_entered = threading.Event()
+                watch_release = threading.Event()
+                job_done = threading.Event()
+
+                def slow_snapshot(_w):
+                    watch_entered.set()
+                    watch_release.wait(timeout=5)
+                    return {"attributes": {"name": "Slow Watch"}}, []
+
+                def runner(_req):
+                    job_done.set()
+                    return {"artifacts": [{"path": str(audio)}]}
+
+                service = WebService(store, catalog_snapshot=slow_snapshot, bridge_runner=runner)
+                job_id = store.enqueue({"url": "https://music.apple.com/us/song/s/2"})
+                service.start()
+                try:
+                    self.assertTrue(watch_entered.wait(timeout=3))
+                    self.assertTrue(job_done.wait(timeout=3))
+                    for _ in range(40):
+                        if store.job_state(job_id) == "complete":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(store.job_state(job_id), "complete")
+                finally:
+                    watch_release.set()
+                    if service._watch_pool is not None:
+                        service._watch_pool.shutdown(wait=True)
+                    service.stop()
+
+    def test_hung_bridge_process_idle_timeout_releases_slot_for_next_job(self):
+        import subprocess
+        import sys
+        import threading
+        from web.service import save_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            root.mkdir()
+            state = Path(tmp) / "state"
+            state.mkdir()
+            audio = root / "second.m4a"
+            audio.write_bytes(b"audio")
+            with patch.dict(
+                os.environ,
+                {
+                    "APMYX_DATA_DIR": str(state),
+                    "APMYX_MUSIC_DIR": str(root),
+                    "APMYX_REQUIRE_MOUNT": "0",
+                    "APMYX_BRIDGE_IDLE_TIMEOUT_SECONDS": "0.25",
+                },
+            ):
+                save_settings({"queue-concurrency": 1, "queue-max-attempts": 1})
+                store = Store(state / "state.sqlite3")
+                job1 = store.enqueue({"url": "https://music.apple.com/us/song/s/101"}, dedupe_key="hung-1")
+                job2 = store.enqueue({"url": "https://music.apple.com/us/song/s/102"}, dedupe_key="hung-2")
+
+                call_num = {"n": 0}
+                second_done = threading.Event()
+
+                def fake_start_process(req, scratch):
+                    call_num["n"] += 1
+                    if call_num["n"] == 1:
+                        # Simulate a hung bridge subprocess that never writes to stdout
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", "import time; time.sleep(30)"],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        proc.stdin.close()
+                        return proc
+                    payload = json.dumps({
+                        "version": 1,
+                        "request_id": req["request_id"],
+                        "event": "complete",
+                        "success": True,
+                        "result": {"artifacts": [{"path": str(audio)}]},
+                    })
+                    proc = subprocess.Popen(
+                        [sys.executable, "-c", "import sys; print(sys.argv[1], flush=True)", payload],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    proc.stdin.close()
+                    second_done.set()
+                    return proc
+
+                with patch("web.service.start_process", side_effect=fake_start_process):
+                    service = WebService(store)
+                    service.start()
+                    try:
+                        self.assertTrue(second_done.wait(timeout=5))
+                        for _ in range(60):
+                            if store.job_state(job2) == "complete" and store.job_state(job1) == "failed":
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual(store.job_state(job1), "failed")
+                        self.assertIn("stalled", store.get_job(job1)["error"].lower())
+                        self.assertEqual(store.job_state(job2), "complete")
+                    finally:
+                        service.stop()
+
+    def test_health_status_reports_worker_and_quiet_hours(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from web.service import save_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            with patch.dict(os.environ, {"APMYX_DATA_DIR": str(state), "APMYX_REQUIRE_MOUNT": "0"}):
+                save_settings({
+                    "quiet-hours-enabled": True,
+                    "quiet-hours-start": "23:00",
+                    "quiet-hours-end": "07:00",
+                    "quiet-hours-tz": "UTC",
+                    "queue-concurrency": 3,
+                })
+                service = WebService(Store(state / "state.sqlite3"))
+                in_night = datetime(2026, 12, 12, 23, 30, tzinfo=ZoneInfo("UTC")).timestamp()
+                st = service.health_status(now=in_night)
+                self.assertFalse(st["worker_alive"])
+                self.assertTrue(st["quiet_hours_paused"])
+                self.assertEqual(st["max_parallel"], 3)
+                self.assertEqual(st["active_downloads"], 0)

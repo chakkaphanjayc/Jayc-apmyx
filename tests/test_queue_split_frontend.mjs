@@ -70,4 +70,11 @@ assert.match(detail, /5\.0 MB \/ 12\.0 MB/);
 assert.match(detail, /2\.5 MB\/s/);
 assert.match(detail, /4x/);
 
+// Verify Live Queue performance & status guards in web/static/index.html
+assert.match(script, /jobsRefreshInFlight/);
+assert.match(script, /compact:"1"/);
+assert.match(script, /loading="lazy"/);
+assert.match(script, /document\.visibilityState!=="hidden"/);
+assert.match(html, /id="queue-status-banner"/);
+
 console.log("test_queue_split_frontend.mjs: ALL PASSED");

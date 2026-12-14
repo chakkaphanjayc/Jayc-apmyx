@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -199,6 +200,25 @@ class WebService:
         self._progress = {}
         self._speed_samples = {}
         self._scanning_watches = set()
+        self._queued_watches = set()
+        self._watch_pool = None
+        self._last_worker_error = None
+
+    def health_status(self, now=None):
+        cfg = load_settings()
+        try:
+            max_parallel = max(1, min(8, int(cfg.get("queue-concurrency") or 1)))
+        except (TypeError, ValueError):
+            max_parallel = 1
+        with self._active_lock:
+            active_downloads = len(self._workers)
+        return {
+            "worker_alive": bool(self._thread and self._thread.is_alive()),
+            "active_downloads": active_downloads,
+            "max_parallel": max_parallel,
+            "quiet_hours_paused": is_quiet_hours(cfg, now=now),
+            "last_worker_error": self._last_worker_error,
+        }
 
     def job_progress(self, job_id):
         with self._active_lock:
@@ -244,6 +264,10 @@ class WebService:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        if self._watch_pool is None:
+            self._watch_pool = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="apmyx-watch-scan"
+            )
         self._thread = threading.Thread(
             target=self._run, name="apmyx-web-worker", daemon=True
         )
@@ -254,6 +278,9 @@ class WebService:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=5)
+        if self._watch_pool is not None:
+            self._watch_pool.shutdown(wait=False, cancel_futures=True)
+            self._watch_pool = None
 
     def wake(self):
         self._wake.set()
@@ -287,6 +314,37 @@ class WebService:
         finally:
             with self._active_lock:
                 self._scanning_watches.discard(watch_id)
+                self._queued_watches.discard(watch_id)
+            self.wake()
+        return True
+
+    def _dispatch_watch(self, watch) -> bool:
+        watch_id = watch["id"]
+        with self._active_lock:
+            if watch_id in self._scanning_watches or watch_id in self._queued_watches:
+                return False
+            self._queued_watches.add(watch_id)
+            pool = self._watch_pool
+            if pool is None:
+                pool = ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="apmyx-watch-scan"
+                )
+                self._watch_pool = pool
+
+        def _run_watch():
+            try:
+                if not self._stop.is_set():
+                    self._scan_watch(watch)
+            finally:
+                with self._active_lock:
+                    self._queued_watches.discard(watch_id)
+
+        try:
+            pool.submit(_run_watch)
+        except RuntimeError:
+            with self._active_lock:
+                self._queued_watches.discard(watch_id)
+            return False
         return True
 
     def _notify_watch_run(self, watch, run):
@@ -319,45 +377,61 @@ class WebService:
 
     def _step(self, now=None) -> bool:
         did_work = False
+        cfg = load_settings()
+        if not is_quiet_hours(cfg, now=now):
+            try:
+                max_parallel = max(1, min(8, int(cfg.get("queue-concurrency") or 1)))
+            except (TypeError, ValueError):
+                max_parallel = 1
+            while not self._stop.is_set():
+                with self._active_lock:
+                    if len(self._workers) >= max_parallel:
+                        break
+                job = self.store.claim_job(now=now)
+                if not job:
+                    break
+                did_work = True
+                with self._active_lock:
+                    self._workers.add(job["id"])
+
+                def _worker(target_job=job):
+                    try:
+                        self._run_job(target_job)
+                    except Exception as exc:
+                        LOGGER.exception(
+                            "Unhandled worker error for job %s", target_job.get("id")
+                        )
+                        try:
+                            self._fail(target_job, exc, stage="worker")
+                        except Exception:
+                            LOGGER.exception(
+                                "Failed to record error for job %s", target_job.get("id")
+                            )
+                    finally:
+                        with self._active_lock:
+                            self._workers.discard(target_job["id"])
+                        self.wake()
+
+                threading.Thread(target=_worker, daemon=True).start()
         for watch in self.store.due_watches(now=now):
             if self._stop.is_set():
                 break
-            if self._scan_watch(watch):
+            if self._dispatch_watch(watch):
                 did_work = True
-        cfg = load_settings()
-        if not is_quiet_hours(cfg, now=now):
-            max_parallel = max(1, min(8, int(cfg.get("queue-concurrency") or 1)))
-            if max_parallel == 1:
-                job = self.store.claim_job(now=now)
-                if job:
-                    did_work = True
-                    self._run_job(job)
-            else:
-                while not self._stop.is_set():
-                    with self._active_lock:
-                        if len(self._workers) >= max_parallel:
-                            break
-                    job = self.store.claim_job(now=now)
-                    if not job:
-                        break
-                    did_work = True
-                    with self._active_lock:
-                        self._workers.add(job["id"])
-
-                    def _worker(target_job=job):
-                        try:
-                            self._run_job(target_job)
-                        finally:
-                            with self._active_lock:
-                                self._workers.discard(target_job["id"])
-                            self.wake()
-
-                    threading.Thread(target=_worker, daemon=True).start()
         return did_work
 
     def _run(self):
         while not self._stop.is_set():
-            did_work = self._step()
+            try:
+                did_work = self._step()
+                self._last_worker_error = None
+            except Exception as exc:
+                LOGGER.exception("Worker loop step failed")
+                self._last_worker_error = str(exc)[:500]
+                did_work = False
+                self._wake.wait(timeout=1.0)
+                self._wake.clear()
+                continue
             if not did_work:
                 self._wake.wait(timeout=2)
                 self._wake.clear()

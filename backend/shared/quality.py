@@ -27,25 +27,31 @@ QUALITY_FALLBACK_LADDERS = {
 _NON_CODEC_ERROR_RE = re.compile(
     r"(?:"
     r"authentication required|not authenticated|logged[\s._-]?out|not logged|"
+    r"no such account|sign in to wrapper|"
     r"unauthenticated|HTTP\s*(?:401|403|429)|rate\s*limit|too many requests|"
     r"timed out|timeout|connection refused|connection reset|actively refused|"
-    r"no connection could be made|connecterror|wrapper_unavailable|"
+    r"no connection could be made|connecterror|wrapper_unavailable|invalid ckc|playback error|"
     r"no space left|permission denied|read-only file system|music mount|"
     r"song not found on apple music|track not found|no matching tracks|"
-    r"no tracks found|unavailable in|region[- ]locked|removed from"
+    r"no tracks found|unavailable in|region[- ]locked|removed from|"
+    r"media is not streamable|this (?:song|track|album|playlist|music-video) does not exist|"
+    r"does not exist in all available storefronts|found no supported media|"
+    r"selected tracks are absent"
     r")",
     re.I,
 )
 
 _CODEC_UNAVAILABLE_RE = re.compile(
     r"(?:"
-    r"audio codec\s+['\"]?[a-z0-9_-]+['\"]?\s+not found|"
-    r"\bcodec\s+['\"]?[a-z0-9_-]+['\"]?\s+not found|"
-    r"lossless audio does not exist|"
-    r"no media segment found in playlist|"
-    r"codec\s+['\"]?[a-z0-9_-]+['\"]?\s+(?:is\s+)?not available|"
+    r"audio codec\s+['\"]?[a-z0-9_.-]+['\"]?\s+not found|"
+    r"\bcodec\s+['\"]?[a-z0-9_.-]+['\"]?\s+not found|"
+    r"(?:lossless|atmos|dolby\s*atmos|spatial|binaural|downmix|aac(?:-lc|-binaural|-downmix)?|alac|ec3|ac3)\s+(?:audio\s+)?does not exist|"
+    r"\baudio\s+does not exist|"
+    r"no media segment found in (?:legacy\s+)?playlist|"
+    r"(?:requested\s+)?(?:format|codec)\s+(?:['\"]?[a-z0-9_.-]+['\"]?\s+)?(?:is\s+)?(?:not available|unavailable)|"
     r"no audio track found|no stream info|"
-    r"requested codec\s+['\"]?[a-z0-9_-]+['\"]?\s+(?:is\s+)?unavailable"
+    r"no (?:downloadable|playable|matching|supported) audio (?:stream|format|codec|variant)|"
+    r"enhancedhls\s+(?:is\s+)?(?:missing|unavailable|not found|does not exist)"
     r")",
     re.I,
 )

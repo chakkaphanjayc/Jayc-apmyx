@@ -18,19 +18,20 @@ from .config import (
     wrapper_headers,
     VIDEO_TOKENS,
 )
+from .formats import resolve_track_quality_candidates
 from .progress import Observer
 
 if __package__.startswith("backend."):
     from ...shared.files import publish_file
     from ...shared.lyrics import extras_for, render_lyrics
     from ...shared.metadata import normalize_metadata
-    from ...shared.quality import is_codec_unavailable_error, normalize_quality, quality_ladder
+    from ...shared.quality import is_codec_unavailable_error, normalize_quality
     from ...shared.token import DeveloperTokenProvider, _expiry
 else:
     from shared.files import publish_file
     from shared.lyrics import extras_for, render_lyrics
     from shared.metadata import normalize_metadata
-    from shared.quality import is_codec_unavailable_error, normalize_quality, quality_ladder
+    from shared.quality import is_codec_unavailable_error, normalize_quality
     from shared.token import DeveloperTokenProvider, _expiry
 
 
@@ -283,9 +284,9 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
         }
     flags = Flags(language=catalog.language)
     codec, ripper = codec_for(request), Ripper()
+    api = next((val for val in bound.values() if hasattr(val, "download_m3u8")), None)
     requested_quality = normalize_quality(request.get("quality", "ALAC"), request["settings"])
     auto_downgrade = bool(request["settings"].get("auto-downgrade-quality", True))
-    ladder = quality_ladder(requested_quality, request["settings"]) if auto_downgrade else (requested_quality,)
     completed, skipped, failed, track_qualities = 0, [], [], []
 
     def _set_download_folders(target_quality):
@@ -367,8 +368,24 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
                 ripper._album_info_cache[
                     (album["id"], url.storefront, flags.language)
                 ] = AlbumMeta.model_validate({"data": [album]})
+                track_ladder, discovered = await resolve_track_quality_candidates(
+                    raw,
+                    requested_quality,
+                    request["settings"],
+                    ripper=ripper,
+                    api=api,
+                )
+                if auto_downgrade and track_ladder and track_ladder[0] != requested_quality:
+                    events.emit(
+                        "log",
+                        level="warning",
+                        message=(
+                            f"{name}: {requested_quality} unavailable; using {track_ladder[0]} "
+                            f"(discovered: {', '.join(discovered) or track_ladder[0]})."
+                        ),
+                    )
                 try:
-                    for attempt_index, candidate_quality in enumerate(ladder):
+                    for attempt_index, candidate_quality in enumerate(track_ladder):
                         observer.reset()
                         ready.clear()
                         candidate_codec = codec_for_quality(candidate_quality)
@@ -386,8 +403,8 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
                             is_codec_err = isinstance(exc, CodecNotFoundException) or is_codec_unavailable_error(
                                 exc, code=getattr(exc, "code", None)
                             )
-                            if is_codec_err and attempt_index + 1 < len(ladder):
-                                next_quality = ladder[attempt_index + 1]
+                            if auto_downgrade and is_codec_err and attempt_index + 1 < len(track_ladder):
+                                next_quality = track_ladder[attempt_index + 1]
                                 events.emit(
                                     "log",
                                     level="warning",

@@ -280,7 +280,8 @@ class Ripper:
             m3u8_url = await self._get_m3u8_url(task, codec, raw_metadata)
 
             if codec == Codec.AAC_LEGACY or (
-                    it(Config).download.codecAlternative and not raw_metadata.attributes.extendedAssetUrls.enhancedHls
+                    it(Config).download.codecAlternative
+                    and not (raw_metadata.attributes.extendedAssetUrls and raw_metadata.attributes.extendedAssetUrls.enhancedHls)
                     and Codec.AAC_LEGACY in it(Config).download.codecPriority):
                 task.metadata.cover = await cover_f
                 if lyrics_f is not None:

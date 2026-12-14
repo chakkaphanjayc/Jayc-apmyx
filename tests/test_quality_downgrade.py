@@ -80,11 +80,23 @@ class CodecErrorDetectionTests(unittest.TestCase):
     def test_positive_codec_unavailable_errors(self):
         positives = [
             "Wrapper Lite downloaded 0 of 1 tracks. Audio codec 'alac' not found",
+            "Wrapper Lite downloaded 0 of 1 tracks. Lossless audio does not exist",
+            "Failed to download song. Lossless audio does not exist",
+            "Failed to download song. Audio does not exist",
             "Audio codec 'ec3' not found",
             "codec ALAC not found within the specified alac-max limit (192000)",
             "Lossless audio does not exist",
+            "Atmos audio does not exist",
+            "Dolby Atmos does not exist",
+            "Binaural audio does not exist",
+            "Downmix audio does not exist",
+            "AAC audio does not exist",
             "No media segment found in playlist",
+            "No media segment found in legacy playlist",
             "No audio track found",
+            "Requested format is not available (media ID: 212037801): ['alac']",
+            "No downloadable audio stream",
+            "enhancedHls is missing",
         ]
         for msg in positives:
             with self.subTest(msg=msg):
@@ -105,7 +117,10 @@ class CodecErrorDetectionTests(unittest.TestCase):
             ("Connection timed out", "network_error"),
             ("Connection refused", "wrapper_unavailable"),
             ("No space left on device", None),
+            ("Wrapper Lite downloaded 0 of 1 tracks. Song not found on Apple Music", None),
             ("Song not found on Apple Music", "not_found"),
+            ("Unable to download song. This song does not exist in all available storefronts", None),
+            ("Media is not streamable: 212037801", None),
             ("Track not found", "track_not_found"),
             ("This release is unavailable in your storefront", "unavailable"),
         ]
@@ -406,6 +421,284 @@ class EnginePerTrackDowngradeTests(unittest.TestCase):
             )
             self.assertTrue((music_root / "ALAC" / "1.m4a").is_file())
             self.assertTrue((music_root / "AAC" / "2.m4a").is_file())
+
+
+class ProactiveAppleFormatDiscoveryTests(unittest.TestCase):
+    def test_parse_m3u8_qualities_and_audio_traits(self):
+        from backend.router.applemusicdecrypt.formats import (
+            parse_m3u8_qualities,
+            qualities_from_audio_traits,
+        )
+
+        master = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-96000-24",NAME="ALAC 96kHz",DEFAULT=NO
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",NAME="AAC 256",DEFAULT=YES
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-atmos-2448",NAME="Dolby Atmos",DEFAULT=NO
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,AUDIO="audio-alac-stereo-96000-24"
+alac.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="audio-atmos-2448"
+atmos.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=256000,AUDIO="audio-stereo-256"
+aac.m3u8
+"""
+        self.assertEqual(
+            parse_m3u8_qualities(master, max_bit_depth=24, max_sample_rate=192000),
+            ["ALAC", "ATMOS", "AAC"],
+        )
+        # Respects alac-max sample rate limit
+        self.assertEqual(
+            parse_m3u8_qualities(master, max_bit_depth=24, max_sample_rate=48000),
+            ["ATMOS", "AAC"],
+        )
+        self.assertEqual(qualities_from_audio_traits(["lossy-stereo"]), {"AAC", "AAC-LC"})
+        self.assertEqual(qualities_from_audio_traits(["lossless", "atmos"]), {"ALAC", "ATMOS"})
+
+    def _run_engine_with_discovery(self, *, requested_quality, auto_downgrade, tracks_spec):
+        _ensure_third_party_stubs()
+
+        class CodecNotFoundException(Exception):
+            pass
+
+        class FakeConfig:
+            def __init__(self):
+                self.download = types.SimpleNamespace(dirPathFormat="", playlistDirPathFormat="")
+
+        class FakeFlags:
+            def __init__(self, language="en-US"):
+                self.language = language
+
+        class FakeModel:
+            @classmethod
+            def model_validate(cls, data):
+                return data
+
+        calls = []
+
+        class FakeRipper:
+            def __init__(self):
+                self._song_info_cache = {}
+                self._album_info_cache = {}
+
+            async def _get_m3u8_cached(self, adam_id):
+                return tracks_spec[adam_id].get("wrapper_m3u8")
+
+            async def rip_song(self, url, codec, flags, playlist=None):
+                calls.append((url.id, codec))
+                spec = tracks_spec[url.id]
+                if codec not in spec["playable_codecs"]:
+                    if not spec.get("wrapper_m3u8") and not (
+                        spec.get("attributes", {}).get("extendedAssetUrls") or {}
+                    ).get("enhancedHls"):
+                        raise RuntimeError("Lossless audio does not exist")
+                    raise CodecNotFoundException(f"Audio codec '{codec}' not found")
+                staged = scratch / f"{url.id}-{codec}.m4a"
+                staged.write_bytes(b"m4a-data")
+                dest = music_root / codec.upper() / f"{url.id}.m4a"
+                bound["destinations"][staged] = dest
+                ready.append((staged, types.SimpleNamespace(lyrics=None)))
+
+        class FakeAPI:
+            async def download_m3u8(self, m3u8_url):
+                for spec in tracks_spec.values():
+                    if m3u8_url in (spec.get("wrapper_m3u8"), spec.get("enhanced_hls_url")):
+                        return spec.get("m3u8_text", "")
+                return ""
+
+        amd_pkg = types.ModuleType("applemusicdecrypt")
+        amd_config = types.ModuleType("applemusicdecrypt.config")
+        amd_config.Config = FakeConfig
+        amd_exc = types.ModuleType("applemusicdecrypt.exceptions")
+        amd_exc.CodecNotFoundException = CodecNotFoundException
+        amd_flags = types.ModuleType("applemusicdecrypt.flags")
+        amd_flags.Flags = FakeFlags
+        amd_album = types.ModuleType("applemusicdecrypt.models.album_meta")
+        amd_album.AlbumMeta = FakeModel
+        amd_song = types.ModuleType("applemusicdecrypt.models.song_data")
+        amd_song.Datum = FakeModel
+        amd_playlist = types.ModuleType("applemusicdecrypt.models.playlist_info")
+        amd_playlist.PlaylistInfo = FakeModel
+        amd_models = types.ModuleType("applemusicdecrypt.models")
+        amd_rip = types.ModuleType("applemusicdecrypt.rip")
+        amd_rip.Ripper = FakeRipper
+        amd_mv = types.ModuleType("applemusicdecrypt.mv")
+        amd_mv.MVRipper = object
+        amd_url = types.ModuleType("applemusicdecrypt.url")
+        amd_url.parse_track = lambda tid, ttype, sf: types.SimpleNamespace(id=tid, storefront=sf)
+
+        stub_mods = {
+            "applemusicdecrypt": amd_pkg,
+            "applemusicdecrypt.config": amd_config,
+            "applemusicdecrypt.exceptions": amd_exc,
+            "applemusicdecrypt.flags": amd_flags,
+            "applemusicdecrypt.models": amd_models,
+            "applemusicdecrypt.models.album_meta": amd_album,
+            "applemusicdecrypt.models.song_data": amd_song,
+            "applemusicdecrypt.models.playlist_info": amd_playlist,
+            "applemusicdecrypt.rip": amd_rip,
+            "applemusicdecrypt.mv": amd_mv,
+            "applemusicdecrypt.url": amd_url,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp) / "scratch"
+            scratch.mkdir()
+            music_root = Path(tmp) / "music"
+            ready = []
+            cfg = FakeConfig()
+            bound = {"destinations": {}, FakeConfig: cfg, "api": FakeAPI()}
+
+            class FakeEvents:
+                def __init__(self):
+                    self.events = []
+                    self.tagger = types.SimpleNamespace(artwork=lambda *a: None)
+
+                def emit(self, event, **data):
+                    self.events.append((event, data))
+
+                def tag_file(self, artifact):
+                    return artifact
+
+            class FakeCatalog:
+                language = "en-US"
+                prefix = "https://amp-api.music.apple.com/v1/catalog/jp"
+
+                async def resource(self, kind, item_id):
+                    if kind == "songs":
+                        return {
+                            "id": item_id,
+                            "type": "songs",
+                            "attributes": {
+                                "name": f"Track {item_id}",
+                                **tracks_spec[item_id].get("attributes", {}),
+                            },
+                            "relationships": {"albums": {"data": [{"id": "10"}]}},
+                        }
+                    return {"id": item_id, "type": "albums", "attributes": {"name": "Album"}}
+
+            tracks = [
+                {"id": tid, "type": "songs", "attributes": {"name": f"Track {tid}"}}
+                for tid in tracks_spec
+            ]
+            request = {
+                "quality": requested_quality,
+                "scratch": str(scratch),
+                "settings": {
+                    AUTO_DOWNGRADE_QUALITY_KEY: auto_downgrade,
+                    "alac-save-folder": str(music_root / "ALAC"),
+                    "aac-save-folder": str(music_root / "AAC"),
+                    "atmos-save-folder": str(music_root / "Atmos"),
+                },
+            }
+
+            with patch.dict(sys.modules, stub_mods):
+                engine = importlib.import_module("backend.router.applemusicdecrypt.engine")
+                from backend.router.applemusicdecrypt.progress import Observer
+
+                events = FakeEvents()
+                observer = Observer(events)
+                with patch.object(
+                    engine,
+                    "publish_file",
+                    lambda src, dst, req: (
+                        dst.parent.mkdir(parents=True, exist_ok=True),
+                        dst.write_bytes(src.read_bytes()),
+                    ),
+                ):
+                    result = asyncio.run(
+                        engine.download(
+                            request,
+                            events,
+                            observer,
+                            ready,
+                            bound,
+                            FakeCatalog(),
+                            {"id": "10", "type": "albums"},
+                            tracks,
+                        )
+                    )
+            return result, calls
+
+    def test_proactive_discovery_mixed_album_and_missing_enhanced_hls(self):
+        aac_only_m3u8 = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=256000,AUDIO="audio-stereo-256"\naac.m3u8\n'
+        alac_m3u8 = (
+            '#EXTM3U\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="audio-alac-stereo-44100-16"\nalac.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=256000,AUDIO="audio-stereo-256"\naac.m3u8\n'
+        )
+        tracks_spec = {
+            # Track 1: full ALAC + AAC
+            "1": {
+                "wrapper_m3u8": "https://example.com/1.m3u8",
+                "m3u8_text": alac_m3u8,
+                "playable_codecs": {"alac", "aac"},
+                "attributes": {"audioTraits": ["lossless"], "extendedAssetUrls": {"enhancedHls": "https://example.com/1.m3u8"}},
+            },
+            # Track 2: enhancedHls exists but only contains AAC (no ALAC)
+            "2": {
+                "wrapper_m3u8": None,
+                "enhanced_hls_url": "https://example.com/2.m3u8",
+                "m3u8_text": aac_only_m3u8,
+                "playable_codecs": {"aac"},
+                "attributes": {"audioTraits": ["lossy-stereo"], "extendedAssetUrls": {"enhancedHls": "https://example.com/2.m3u8"}},
+            },
+            # Track 3 (like 212037801): no wrapper m3u8 and no enhancedHls -> proactive AAC-LC
+            "3": {
+                "wrapper_m3u8": None,
+                "playable_codecs": {"aac-legacy"},
+                "attributes": {"audioTraits": [], "extendedAssetUrls": {"plus": "https://example.com/plus"}},
+            },
+        }
+        result, calls = self._run_engine_with_discovery(
+            requested_quality="ALAC",
+            auto_downgrade=True,
+            tracks_spec=tracks_spec,
+        )
+        # Proactive discovery picks the right codec on the first try for every track!
+        self.assertEqual(calls, [("1", "alac"), ("2", "aac"), ("3", "aac-legacy")])
+        self.assertEqual(result["completed"], 3)
+        self.assertEqual(result["requested_quality"], "ALAC")
+        self.assertEqual(result["actual_quality"], "ALAC/AAC/AAC-LC")
+        self.assertEqual(result["downgraded_from"], "ALAC")
+
+    def test_proactive_discovery_atmos_falls_back_to_alac_from_m3u8(self):
+        alac_m3u8 = (
+            '#EXTM3U\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="audio-alac-stereo-44100-16"\nalac.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=256000,AUDIO="audio-stereo-256"\naac.m3u8\n'
+        )
+        tracks_spec = {
+            "10": {
+                "wrapper_m3u8": "https://example.com/10.m3u8",
+                "m3u8_text": alac_m3u8,
+                "playable_codecs": {"alac", "aac"},
+                "attributes": {"audioTraits": ["lossless"], "extendedAssetUrls": {"enhancedHls": "https://example.com/10.m3u8"}},
+            }
+        }
+        result, calls = self._run_engine_with_discovery(
+            requested_quality="ATMOS",
+            auto_downgrade=True,
+            tracks_spec=tracks_spec,
+        )
+        self.assertEqual(calls, [("10", "alac")])
+        self.assertEqual(result["requested_quality"], "ATMOS")
+        self.assertEqual(result["actual_quality"], "ALAC")
+        self.assertEqual(result["downgraded_from"], "ATMOS")
+
+    def test_auto_downgrade_disabled_preserves_strict_lossless_failure(self):
+        tracks_spec = {
+            "212037801": {
+                "wrapper_m3u8": None,
+                "playable_codecs": {"aac-legacy"},
+                "attributes": {"audioTraits": [], "extendedAssetUrls": {"plus": "https://example.com/plus"}},
+            }
+        }
+        with self.assertRaises(Exception) as ctx:
+            self._run_engine_with_discovery(
+                requested_quality="ALAC",
+                auto_downgrade=False,
+                tracks_spec=tracks_spec,
+            )
+        self.assertIn("Lossless audio does not exist", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,34 @@ import sys
 from .common import BackendError, RUNTIME, http_json, normalize_tracks, save_folder, tcp_check
 from .gamdl_progress import GamdlProgress
 
+if __package__.startswith("backend."):
+    from ..shared.quality import normalize_quality, quality_ladder
+else:
+    from shared.quality import normalize_quality, quality_ladder
+
+GAMDL_CODEC_MAP = {
+    "ATMOS": "atmos",
+    "ALAC": "alac",
+    "AAC-BINAURAL": "aac-binaural",
+    "AAC-DOWNMIX": "aac-downmix",
+    "AAC": "aac",
+    "AAC-LC": "aac-web",
+}
+
+GAMDL_CODEC_TO_QUALITY = {
+    "atmos": "ATMOS",
+    "ac3": "ATMOS",
+    "alac": "ALAC",
+    "aac-binaural": "AAC-BINAURAL",
+    "aac-he-binaural": "AAC-BINAURAL",
+    "aac-downmix": "AAC-DOWNMIX",
+    "aac-he-downmix": "AAC-DOWNMIX",
+    "aac": "AAC",
+    "aac-he": "AAC",
+    "aac-web": "AAC-LC",
+    "aac-he-web": "AAC-LC",
+}
+
 
 TEMPLATE_FIELDS = {
     "AlbumName": "album",
@@ -205,21 +233,21 @@ class Adapter:
                 return Cover(template_url=template, url=sized, file_extension=".jpg")
 
             base_interface.get_cover = get_cover
-            quality = request.get("quality", "ALAC").upper()
+            requested_quality = normalize_quality(request.get("quality", "ALAC"), settings)
+            quality = requested_quality
+            auto_downgrade = bool(settings.get("auto-downgrade-quality", True))
+            ladder = quality_ladder(requested_quality, settings) if auto_downgrade else (requested_quality,)
             base_interface.lyrics_type = settings.get("lrc-type") or "lyrics"
-            codec = (
-                "alac"
-                if quality == "ALAC"
-                else "atmos"
-                if quality == "ATMOS"
-                else {"aac-lc": "aac-web"}.get(
-                    settings.get("aac-type", "aac-lc"),
-                    settings.get("aac-type", "aac-lc"),
-                )
-            )
+            codec_priority = []
+            for item in ladder:
+                mapped = GAMDL_CODEC_MAP.get(item)
+                if mapped:
+                    sc = SongCodec(mapped)
+                    if sc not in codec_priority:
+                        codec_priority.append(sc)
             song = AppleMusicSongInterface(
                 base_interface,
-                codec_priority=[SongCodec(codec)],
+                codec_priority=codec_priority,
                 synced_lyrics_format=SyncedLyricsFormat(
                     settings.get("lrc-format", "lrc")
                 ),
@@ -424,6 +452,8 @@ class Adapter:
                 no_synced_lyrics=not settings.get("save-lrc-file", False),
             )
             completed, failed, skipped = 0, 0, []
+            track_qualities = []
+            last_error = None
             async for item in downloader.get_download_item_from_url(request["url"]):
                 media = item.media
                 if media.partial:
@@ -452,6 +482,13 @@ class Adapter:
                 )
                 try:
                     album_metadata = await album_for(media)
+                    audio_track = getattr(stream_info, "audio_track", None)
+                    raw_stream_codec = (
+                        str(getattr(getattr(audio_track, "codec", None), "value", getattr(audio_track, "codec", "")) or "")
+                        .strip()
+                        .lower()
+                    )
+                    actual_quality = GAMDL_CODEC_TO_QUALITY.get(raw_stream_codec, requested_quality)
                     current_metadata.clear()
                     current_metadata.update(
                         version=1, track=raw, album=album_metadata,
@@ -460,11 +497,26 @@ class Adapter:
                         position=media.index + 1, total=media.total,
                         lyrics=(media.lyrics.synced or media.lyrics.unsynced or "") if media.lyrics else "",
                         lyrics_ttml=getattr(media.lyrics, "ttml", None),
+                        requested_quality=requested_quality,
+                        actual_quality=actual_quality,
+                        **(
+                            {"downgraded_from": requested_quality}
+                            if actual_quality != requested_quality
+                            else {}
+                        ),
                     )
                     if not settings.get("embed-lrc", True) and media.tags:
                         media.tags = dataclasses.replace(media.tags, lyrics=None)
                     await downloader.download(item)
                     completed += 1
+                    track_qualities.append(
+                        {
+                            "track_id": media.media_id,
+                            "name": name,
+                            "requested_quality": requested_quality,
+                            "actual_quality": actual_quality,
+                        }
+                    )
                     events.emit(
                         "progress",
                         data={
@@ -489,13 +541,35 @@ class Adapter:
                         )
                     else:
                         failed += 1
+                        last_error = exc
                         events.emit("log", level="error", message=f"{name}: {exc}")
             if failed or not (completed or skipped):
+                detail = f" {last_error}" if last_error else ""
                 raise BackendError(
                     "download_failed",
-                    f"Wrapper v2 downloaded {completed} of {completed + failed} tracks.",
+                    f"Wrapper v2 downloaded {completed} of {completed + failed} tracks.{detail}",
                 )
-            return {"completed": completed, "skipped": skipped}
+            unique_actual = list(dict.fromkeys(item["actual_quality"] for item in track_qualities))
+            summary_actual = (
+                unique_actual[0]
+                if len(unique_actual) == 1
+                else "/".join(unique_actual)
+                if unique_actual
+                else requested_quality
+            )
+            summary_downgraded_from = (
+                requested_quality
+                if any(q != requested_quality for q in unique_actual)
+                else None
+            )
+            return {
+                "completed": completed,
+                "skipped": skipped,
+                "requested_quality": requested_quality,
+                "actual_quality": summary_actual,
+                "downgraded_from": summary_downgraded_from,
+                "track_qualities": track_qualities,
+            }
         finally:
             if base_interface is not None:
                 await base_interface.itunes_api.client.aclose()

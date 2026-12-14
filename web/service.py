@@ -19,6 +19,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 
 from backend.router.common import BackendError, snapshot
+from backend.shared.quality import (
+    AUTO_DOWNGRADE_QUALITY_KEY,
+    apply_quality_to_settings,
+    is_codec_unavailable_error,
+    next_fallback_quality,
+    normalize_quality,
+)
 from src.core.bridge_client import consume, request_for, start_process, terminate_tree
 
 from . import apple
@@ -106,6 +113,7 @@ def default_settings():
             "prevent-duplicate-songs": True,
             "refuse-instrumental": True,
             "refuse-tv-version": True,
+            AUTO_DOWNGRADE_QUALITY_KEY: True,
         },
     )
     return settings
@@ -367,48 +375,85 @@ class WebService:
         except OSError as exc:
             self._fail(job, BackendError("music_unavailable", str(exc), True), stage="preflight")
             return
-        if self.bridge_runner:
-            try:
-                result = self.bridge_runner(job["request"])
-                self._complete(job, result)
-            except Exception as exc:
-                self._fail(job, exc, stage="download")
-            return
-
         request = job["request"]
-        operation = request.get("operation", "download")
-        bridge_request = request_for(
-            operation,
-            request.get("url", ""),
-            request.get("settings"),
-            quality=request.get("quality", "ALAC"),
-            **({"track_ids": request["track_ids"]} if "track_ids" in request else {}),
-        )
-        last_stage = "download"
-        try:
-            with tempfile.TemporaryDirectory(prefix="apmyx-watch-") as scratch:
-                process = start_process(bridge_request, scratch)
-                with self._active_lock:
-                    self._active[job["id"]] = process
-                    if self.store.job_state(job["id"]) == "cancelled":
-                        terminate_tree(process)
-                try:
-                    result = consume(process, lambda event: self._record_progress(job["id"], event),
-                                     bridge_request["request_id"])
-                finally:
-                    with self._active_lock:
-                        self._active.pop(job["id"], None)
-                        self._speed_samples.pop(job["id"], None)
-                        prog = self._progress.pop(job["id"], None)
-                        if isinstance(prog, dict) and prog.get("phase"):
-                            last_stage = str(prog["phase"])
+        base_settings = request.get("settings") or {}
+        if AUTO_DOWNGRADE_QUALITY_KEY in base_settings:
+            auto_downgrade = bool(base_settings.get(AUTO_DOWNGRADE_QUALITY_KEY))
+        else:
+            auto_downgrade = bool(load_settings().get(AUTO_DOWNGRADE_QUALITY_KEY, True))
+        requested_quality = normalize_quality(request.get("quality", "ALAC"), base_settings)
+        current_quality = requested_quality
+        attempted = set()
+
+        while True:
             if self.store.job_state(job["id"]) == "cancelled":
                 return
-            self._complete(job, result)
-        except Exception as exc:
-            self._fail(job, exc, stage=last_stage)
+            attempt_settings = apply_quality_to_settings(current_quality, base_settings)
+            attempt_settings[AUTO_DOWNGRADE_QUALITY_KEY] = auto_downgrade
+            attempt_request = {**request, "quality": current_quality, "settings": attempt_settings}
+            last_stage = "download"
+            try:
+                if self.bridge_runner:
+                    result = self.bridge_runner(attempt_request)
+                else:
+                    operation = attempt_request.get("operation", "download")
+                    bridge_request = request_for(
+                        operation,
+                        attempt_request.get("url", ""),
+                        attempt_settings,
+                        quality=current_quality,
+                        **({"track_ids": attempt_request["track_ids"]} if "track_ids" in attempt_request else {}),
+                    )
+                    with tempfile.TemporaryDirectory(prefix="apmyx-watch-") as scratch:
+                        process = start_process(bridge_request, scratch)
+                        with self._active_lock:
+                            self._active[job["id"]] = process
+                            if self.store.job_state(job["id"]) == "cancelled":
+                                terminate_tree(process)
+                        try:
+                            result = consume(
+                                process,
+                                lambda event: self._record_progress(job["id"], event),
+                                bridge_request["request_id"],
+                            )
+                        finally:
+                            with self._active_lock:
+                                self._active.pop(job["id"], None)
+                                self._speed_samples.pop(job["id"], None)
+                                prog = self._progress.pop(job["id"], None)
+                                if isinstance(prog, dict) and prog.get("phase"):
+                                    last_stage = str(prog["phase"])
+                if self.store.job_state(job["id"]) == "cancelled":
+                    return
+                self._complete(
+                    job,
+                    result,
+                    requested_quality=requested_quality,
+                    attempt_quality=current_quality,
+                )
+                return
+            except Exception as exc:
+                if self.store.job_state(job["id"]) == "cancelled":
+                    return
+                if auto_downgrade and is_codec_unavailable_error(exc, code=getattr(exc, "code", None)):
+                    attempted.add(current_quality)
+                    next_quality = next_fallback_quality(
+                        current_quality, attempted=attempted, settings=base_settings
+                    )
+                    if next_quality:
+                        LOGGER.warning(
+                            "Job %s: %s unavailable (%s); retrying with %s",
+                            job["id"],
+                            current_quality,
+                            exc,
+                            next_quality,
+                        )
+                        current_quality = next_quality
+                        continue
+                self._fail(job, exc, stage=last_stage)
+                return
 
-    def _complete(self, job, result):
+    def _complete(self, job, result, requested_quality=None, attempt_quality=None):
         artifacts = result.get("artifacts", []) if isinstance(result, dict) else []
         published = [
             str(item.get("path") or item.get("final_path") or "")
@@ -439,11 +484,31 @@ class WebService:
                 },
             )
             return
-        self.store.finish_job(job["id"], True)
+        req_obj = job.get("request") or {}
+        req_quality = requested_quality or normalize_quality(
+            req_obj.get("quality", "ALAC"), req_obj.get("settings")
+        )
+        res_actual = result.get("actual_quality") if isinstance(result, dict) else None
+        actual_quality = res_actual or attempt_quality or req_quality
+        downgraded_from = (
+            (result.get("downgraded_from") if isinstance(result, dict) else None)
+            or (req_quality if actual_quality != req_quality else None)
+        )
+        self.store.finish_job(
+            job["id"],
+            True,
+            quality_info={
+                "requested_quality": req_quality,
+                "actual_quality": actual_quality,
+                "downgraded_from": downgraded_from,
+            },
+        )
 
     @staticmethod
     def _is_missing_or_not_found(exc) -> bool:
         code = getattr(exc, "code", "") or ""
+        if is_codec_unavailable_error(exc, code=code):
+            return False
         text = str(exc).lower()
         if code in {"not_found", "track_not_found", "missing", "unavailable"}:
             return True

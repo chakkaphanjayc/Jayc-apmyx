@@ -85,6 +85,7 @@ class Store:
                     connection.execute("PRAGMA user_version = 2")
                 self._ensure_library_index(connection)
                 self._ensure_jobs_error_details(connection)
+                self._ensure_jobs_result_details(connection)
                 # A process killed during a bridge call must leave work restartable.
                 connection.execute(
                     """UPDATE jobs SET state='pending', attempts=MAX(0,attempts-1),
@@ -211,6 +212,15 @@ class Store:
         }
         if "error_details_json" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN error_details_json TEXT")
+
+    @staticmethod
+    def _ensure_jobs_result_details(db):
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        if "result_details_json" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN result_details_json TEXT")
 
     # ---- Profiles ----
 
@@ -726,12 +736,13 @@ class Store:
             result["request"] = json.loads(result.pop("request_json"))
             return result
 
-    def finish_job(self, job_id, success, error=None, retryable=False, skipped=False, max_attempts=MAX_JOB_ATTEMPTS, retry_delay=60, retry_multiplier=2, now=None, error_details=None):
+    def finish_job(self, job_id, success, error=None, retryable=False, skipped=False, max_attempts=MAX_JOB_ATTEMPTS, retry_delay=60, retry_multiplier=2, now=None, error_details=None, quality_info=None):
         now = time.time() if now is None else now
         limit = max(1, int(max_attempts or MAX_JOB_ATTEMPTS))
         base_delay = max(10, int(retry_delay or 60))
         multiplier = max(1, min(5, int(retry_multiplier or 2)))
         details_json = None
+        result_details_json = _json(quality_info) if success and isinstance(quality_info, dict) else None
         if not success:
             if isinstance(error_details, dict):
                 payload = dict(error_details)
@@ -749,8 +760,8 @@ class Store:
                 return
             if success:
                 db.execute(
-                    "UPDATE jobs SET state='complete',error=NULL,error_details_json=NULL,updated=? WHERE id=?",
-                    (now, job_id),
+                    "UPDATE jobs SET state='complete',error=NULL,error_details_json=NULL,result_details_json=?,updated=? WHERE id=?",
+                    (result_details_json, now, job_id),
                 )
                 if row["watch_id"] and row["track_id"]:
                     job = db.execute(
@@ -801,7 +812,7 @@ class Store:
         now = time.time()
         with self.connect() as db:
             return db.execute(
-                """UPDATE jobs SET state='pending',attempts=0,error=NULL,error_details_json=NULL,available_at=?,updated=?
+                """UPDATE jobs SET state='pending',attempts=0,error=NULL,error_details_json=NULL,result_details_json=NULL,available_at=?,updated=?
                    WHERE id=? AND state IN ('failed','skipped','cancelled')""",
                 (now, now, job_id),
             ).rowcount == 1
@@ -812,7 +823,7 @@ class Store:
         with self.connect() as db:
             for job_id in dict.fromkeys(job_ids):
                 changed = db.execute(
-                    """UPDATE jobs SET state='pending',attempts=0,error=NULL,error_details_json=NULL,available_at=?,updated=?
+                    """UPDATE jobs SET state='pending',attempts=0,error=NULL,error_details_json=NULL,result_details_json=NULL,available_at=?,updated=?
                        WHERE id=? AND state IN ('failed','skipped','cancelled')""",
                     (now, now, job_id),
                 ).rowcount
@@ -862,6 +873,19 @@ class Store:
                         item["error_details"] = None
                 else:
                     item["error_details"] = None
+                raw_result_details = item.pop("result_details_json", None)
+                result_details = None
+                if raw_result_details:
+                    try:
+                        result_details = json.loads(raw_result_details)
+                    except ValueError:
+                        result_details = None
+                item["requested_quality"] = (
+                    (result_details or {}).get("requested_quality")
+                    or item["request"].get("quality")
+                )
+                item["actual_quality"] = (result_details or {}).get("actual_quality")
+                item["downgraded_from"] = (result_details or {}).get("downgraded_from")
                 result.append(item)
             return result
 

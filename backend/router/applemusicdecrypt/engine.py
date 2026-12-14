@@ -8,18 +8,29 @@ import requests
 
 from ..common import BackendError, classify_error, normalize_tracks
 from .catalog import Catalog
-from .config import codec_for, storefront_for, template, translate_settings, wrapper_headers, VIDEO_TOKENS
+from .config import (
+    codec_for,
+    codec_for_quality,
+    folder_for_quality,
+    storefront_for,
+    template,
+    translate_settings,
+    wrapper_headers,
+    VIDEO_TOKENS,
+)
 from .progress import Observer
 
 if __package__.startswith("backend."):
     from ...shared.files import publish_file
     from ...shared.lyrics import extras_for, render_lyrics
     from ...shared.metadata import normalize_metadata
+    from ...shared.quality import is_codec_unavailable_error, normalize_quality, quality_ladder
     from ...shared.token import DeveloperTokenProvider, _expiry
 else:
     from shared.files import publish_file
     from shared.lyrics import extras_for, render_lyrics
     from shared.metadata import normalize_metadata
+    from shared.quality import is_codec_unavailable_error, normalize_quality, quality_ladder
     from shared.token import DeveloperTokenProvider, _expiry
 
 
@@ -272,7 +283,23 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
         }
     flags = Flags(language=catalog.language)
     codec, ripper = codec_for(request), Ripper()
-    completed, skipped, failed = 0, [], []
+    requested_quality = normalize_quality(request.get("quality", "ALAC"), request["settings"])
+    auto_downgrade = bool(request["settings"].get("auto-downgrade-quality", True))
+    ladder = quality_ladder(requested_quality, request["settings"]) if auto_downgrade else (requested_quality,)
+    completed, skipped, failed, track_qualities = 0, [], [], []
+
+    def _set_download_folders(target_quality):
+        from applemusicdecrypt.config import Config
+
+        cfg = bound.get(Config)
+        if cfg is None:
+            return
+        folder = folder_for_quality(request["settings"], target_quality)
+        artist = template(request["settings"].get("artist-folder-format", "{UrlArtistName}"))
+        album = template(request["settings"].get("album-folder-format", "{AlbumName}"))
+        playlist_fmt = template(request["settings"].get("playlist-folder-format", "{PlaylistName}"))
+        cfg.download.dirPathFormat = str(folder / artist / album)
+        cfg.download.playlistDirPathFormat = str(folder / playlist_fmt)
     for index, (position, item) in enumerate(entries, 1):
         observer.reset()
         ready.clear()
@@ -312,6 +339,7 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
                 if enabled
             )
             url = parse_track(raw["id"], raw["type"], catalog.prefix.split("/")[3])
+            actual_quality = requested_quality
             if raw["type"] == "music-videos":
                 await MVRipper().rip(
                     url,
@@ -324,6 +352,9 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
                     if parent.get("type") == "albums"
                     else None,
                 )
+                failure = observer.failure()
+                if failure:
+                    raise failure
             else:
                 if not album:
                     raise BackendError(
@@ -336,10 +367,36 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
                 ripper._album_info_cache[
                     (album["id"], url.storefront, flags.language)
                 ] = AlbumMeta.model_validate({"data": [album]})
-                await ripper.rip_song(url, codec, flags, playlist=playlist_model)
-            failure = observer.failure()
-            if failure:
-                raise failure
+                try:
+                    for attempt_index, candidate_quality in enumerate(ladder):
+                        observer.reset()
+                        ready.clear()
+                        candidate_codec = codec_for_quality(candidate_quality)
+                        _set_download_folders(candidate_quality)
+                        try:
+                            await ripper.rip_song(url, candidate_codec, flags, playlist=playlist_model)
+                            failure = observer.failure()
+                            if failure:
+                                raise failure
+                            actual_quality = candidate_quality
+                            break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            is_codec_err = isinstance(exc, CodecNotFoundException) or is_codec_unavailable_error(
+                                exc, code=getattr(exc, "code", None)
+                            )
+                            if is_codec_err and attempt_index + 1 < len(ladder):
+                                next_quality = ladder[attempt_index + 1]
+                                events.emit(
+                                    "log",
+                                    level="warning",
+                                    message=f"{name}: {candidate_quality} unavailable ({exc}); downgrading to {next_quality}.",
+                                )
+                                continue
+                            raise
+                finally:
+                    _set_download_folders(requested_quality)
             if observer.skipped:
                 skipped.append(name)
                 events.emit(
@@ -374,6 +431,13 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
                     "position": position,
                     "total": len(tracks),
                     "lyrics_ttml": lyrics,
+                    "requested_quality": requested_quality,
+                    "actual_quality": actual_quality,
+                    **(
+                        {"downgraded_from": requested_quality}
+                        if actual_quality != requested_quality
+                        else {}
+                    ),
                 }
             events.tag_file(artifact)
             events.emit(
@@ -410,6 +474,14 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
                 except OSError as exc:
                     events.emit("log", level="warning", message=f"{name}: could not save {target.name}: {exc}")
             completed += 1
+            track_qualities.append(
+                {
+                    "track_id": raw["id"],
+                    "name": name,
+                    "requested_quality": requested_quality,
+                    "actual_quality": actual_quality,
+                }
+            )
             events.emit("progress", data={"type": "track_complete", "name": name})
         except asyncio.CancelledError:
             raise
@@ -436,4 +508,24 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
             "download_failed",
             f"Wrapper Lite downloaded {completed} of {completed + len(failed)} tracks. {failed[0]}",
         )
-    return {"completed": completed, "skipped": skipped}
+    unique_actual = list(dict.fromkeys(item["actual_quality"] for item in track_qualities))
+    summary_actual = (
+        unique_actual[0]
+        if len(unique_actual) == 1
+        else "/".join(unique_actual)
+        if unique_actual
+        else requested_quality
+    )
+    summary_downgraded_from = (
+        requested_quality
+        if any(q != requested_quality for q in unique_actual)
+        else None
+    )
+    return {
+        "completed": completed,
+        "skipped": skipped,
+        "requested_quality": requested_quality,
+        "actual_quality": summary_actual,
+        "downgraded_from": summary_downgraded_from,
+        "track_qualities": track_qualities,
+    }

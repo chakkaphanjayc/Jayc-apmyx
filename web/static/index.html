@@ -387,6 +387,7 @@
           <label class="check-label"><input id="prevent-duplicate-songs" type="checkbox">Prevent duplicate songs (skip already downloaded or queued tracks)</label>
           <label class="check-label"><input id="refuse-instrumental" type="checkbox">Refuse instrumental / off-vocal / karaoke versions</label>
           <label class="check-label"><input id="refuse-tv-version" type="checkbox">Refuse TV Size / TV Version / Anime Size versions</label>
+          <label class="check-label"><input id="auto-downgrade-quality" type="checkbox">Automatically downgrade audio quality if requested codec is unavailable (e.g. ALAC → AAC)</label>
         </div>
       </details>
       <details id="automation-quiet-hours">
@@ -1622,6 +1623,7 @@ async function loadSettings(){try{const [{settings,secrets,advanced_fields},dirD
   $("prevent-duplicate-songs").checked=settings["prevent-duplicate-songs"]??true;
   $("refuse-instrumental").checked=settings["refuse-instrumental"]??true;
   $("refuse-tv-version").checked=settings["refuse-tv-version"]??true;
+  $("auto-downgrade-quality").checked=settings["auto-downgrade-quality"]??true;
   $("quiet-hours-enabled").checked=Boolean(settings["quiet-hours-enabled"]);
   $("quiet-hours-start").value=settings["quiet-hours-start"]??"23:00";
   $("quiet-hours-end").value=settings["quiet-hours-end"]??"07:00";
@@ -1719,6 +1721,7 @@ $("save-settings").onclick=async()=>{
       "prevent-duplicate-songs":$("prevent-duplicate-songs").checked,
       "refuse-instrumental":$("refuse-instrumental").checked,
       "refuse-tv-version":$("refuse-tv-version").checked,
+      "auto-downgrade-quality":$("auto-downgrade-quality").checked,
       "quiet-hours-start":$("quiet-hours-start").value.trim()||"23:00",
       "quiet-hours-end":$("quiet-hours-end").value.trim()||"07:00",
       "quiet-hours-tz":$("quiet-hours-tz").value.trim()||"UTC",
@@ -1888,6 +1891,17 @@ $("job-error-retry").onclick=async()=>{
     showToast("Re-queued job for download.");
   }catch(e){btn.disabled=false;showToast(extractErrorMessage(e));}
 };
+function formatQualityBadge(job){
+  const req=job?.requested_quality||job?.request?.quality||"";
+  const actual=job?.actual_quality||"";
+  const downgradedFrom=job?.downgraded_from||(actual&&req&&actual!==req?req:"");
+  if(job?.state==="complete"&&actual&&downgradedFrom&&actual!==downgradedFrom){
+    return{text:`${actual} (from ${downgradedFrom})`,cls:"pill warn",downgraded:true};
+  }
+  if(actual)return{text:actual,cls:"pill",downgraded:false};
+  if(req)return{text:req,cls:"pill",downgraded:false};
+  return null;
+}
 function renderJobRow(job){
   const row=el("div",undefined,"job"),selWrap=el("div",undefined,"job-select-wrap"),left=el("div",undefined,"cardhead grow"),info=el("div",undefined,"grow"),request=job.request||{},p=job.progress;
   const title=readableJobTitle(request,p,job.track_id);
@@ -1898,7 +1912,8 @@ function renderJobRow(job){
   if(request.artwork_url){const img=el("img",undefined,"art");img.src=request.artwork_url;img.alt="";img.style.width="48px";img.style.height="48px";left.append(img);}
   const titleRow=el("div",undefined,"row wrap");
   titleRow.append(el("div",title,"title"));
-  if(request.quality)titleRow.append(el("span",request.quality,"pill"));
+  const qBadge=formatQualityBadge(job);
+  if(qBadge)titleRow.append(el("span",qBadge.text,qBadge.cls));
   const waiting=isRetryWaiting(job);
   const stLabel=waiting?"waiting to retry":job.state;
   const stCls=job.state==="complete"?"pill ok":waiting?"pill warn":job.state==="failed"?"pill error":"pill";

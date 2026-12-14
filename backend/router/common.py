@@ -39,6 +39,7 @@ DEFAULTS = {
     "wrapper-v2-decrypt-port": 10020,
     "decrypt-m3u8-port": "127.0.0.1:10020",
     "get-m3u8-port": "127.0.0.1:20020",
+    "auto-downgrade-quality": True,
 }
 UNSUPPORTED = {
     "applemusicdecrypt": {

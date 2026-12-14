@@ -28,6 +28,13 @@ from starlette.concurrency import run_in_threadpool
 from backend.router.common import BackendError
 from backend.shared.lyric_sources import catalog_ttml, wrapper_ttml
 from backend.shared.lyrics import extras_for, render_lyrics
+from backend.shared.quality import (
+    AUTO_DOWNGRADE_QUALITY_KEY,
+    apply_quality_to_settings,
+    is_codec_unavailable_error,
+    next_fallback_quality,
+    normalize_quality,
+)
 from src.core.bridge_client import request_for, run_request
 
 from . import apple
@@ -805,6 +812,9 @@ def _enrich_job(record: dict, default_max: int | None = None) -> dict:
     record["progress"] = service.job_progress(record["id"])
     record["max_attempts"] = max_attempts
     record["next_run_at"] = record.get("available_at") if record.get("state") == "pending" else None
+    record.setdefault("requested_quality", request.get("quality"))
+    record.setdefault("actual_quality", None)
+    record.setdefault("downgraded_from", None)
     _redact_settings(request.get("settings"))
     return record
 
@@ -1275,6 +1285,7 @@ def put_settings(body: SettingsRequest):
             PREVENT_DUPLICATE_SONGS_KEY,
             REFUSE_INSTRUMENTAL_KEY,
             REFUSE_TV_VERSION_KEY,
+            AUTO_DOWNGRADE_QUALITY_KEY,
         ) and value is not None:
             if type(value) is not bool:
                 raise HTTPException(422, f"{key} must be a boolean.")
@@ -1699,20 +1710,49 @@ async def direct_download(payload: DownloadRequest):
         try:
             for key in ("alac-save-folder", "aac-save-folder", "atmos-save-folder", "mv-save-folder"):
                 settings[key] = str(temp_root)
-            request = request_for(
-                "download",
-                url=url,
-                settings=settings,
-                quality=quality,
-                **({"track_ids": payload.track_ids} if payload.track_ids is not None else {}),
-            )
+            auto_downgrade = bool(settings.get(AUTO_DOWNGRADE_QUALITY_KEY, True))
+            requested_quality = normalize_quality(quality, settings)
+            current_quality = requested_quality
+            attempted = set()
             artifacts = []
 
             def on_event(event):
                 if event.get("event") == "artifact" and event.get("path"):
                     artifacts.append(Path(event["path"]))
 
-            result = run_request(request, callback=on_event)
+            while True:
+                attempt_settings = apply_quality_to_settings(current_quality, settings)
+                attempt_settings[AUTO_DOWNGRADE_QUALITY_KEY] = auto_downgrade
+                request = request_for(
+                    "download",
+                    url=url,
+                    settings=attempt_settings,
+                    quality=current_quality,
+                    **({"track_ids": payload.track_ids} if payload.track_ids is not None else {}),
+                )
+                artifacts.clear()
+                try:
+                    result = run_request(request, callback=on_event)
+                    break
+                except Exception as exc:
+                    if auto_downgrade and is_codec_unavailable_error(exc, code=getattr(exc, "code", None)):
+                        attempted.add(current_quality)
+                        next_quality = next_fallback_quality(
+                            current_quality, attempted=attempted, settings=settings
+                        )
+                        if next_quality:
+                            current_quality = next_quality
+                            continue
+                    raise
+
+            actual_quality = (
+                (result.get("actual_quality") if isinstance(result, dict) else None)
+                or current_quality
+            )
+            downgraded_from = (
+                (result.get("downgraded_from") if isinstance(result, dict) else None)
+                or (requested_quality if actual_quality != requested_quality else None)
+            )
             if not artifacts and isinstance(result, dict):
                 for item in result.get("artifacts", []):
                     if isinstance(item, dict) and (p := item.get("path") or item.get("final_path")):
@@ -1734,8 +1774,14 @@ async def direct_download(payload: DownloadRequest):
                     413,
                     "Direct download exceeds the maximum size or track count; queue it to the library instead.",
                 )
+            quality_headers = {
+                "X-Requested-Quality": requested_quality,
+                "X-Actual-Quality": actual_quality,
+            }
+            if downgraded_from:
+                quality_headers["X-Downgraded-From"] = downgraded_from
             if len(files) == 1:
-                return temp_root, files[0], files[0].name, "application/octet-stream"
+                return temp_root, files[0], files[0].name, "application/octet-stream", quality_headers
             zip_path = temp_root / "apmyx-download.zip"
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 for file_path in files:
@@ -1745,13 +1791,13 @@ async def direct_download(payload: DownloadRequest):
                         else file_path.name
                     )
                     zf.write(file_path, arcname)
-            return temp_root, zip_path, "apmyx-download.zip", "application/zip"
+            return temp_root, zip_path, "apmyx-download.zip", "application/zip", quality_headers
         except Exception:
             shutil.rmtree(temp_root, ignore_errors=True)
             raise
 
     try:
-        temp_root, file_path, filename, media_type = await run_in_threadpool(_run_temp)
+        temp_root, file_path, filename, media_type, quality_headers = await run_in_threadpool(_run_temp)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -1763,6 +1809,7 @@ async def direct_download(payload: DownloadRequest):
         file_path,
         filename=safe_name,
         media_type=media_type,
+        headers=quality_headers,
         background=BackgroundTask(shutil.rmtree, temp_root, ignore_errors=True),
     )
 

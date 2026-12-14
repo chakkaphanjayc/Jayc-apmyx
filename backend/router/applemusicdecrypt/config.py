@@ -4,9 +4,11 @@ from urllib.parse import urlsplit
 from ..common import BackendError
 if __package__.startswith("backend."):
     from ...shared.folders import save_folder
+    from ...shared.quality import normalize_quality, quality_ladder
     from ...shared.settings import APPLE_MUSIC_DECRYPT_DEFAULTS, INTEGER_RANGES
 else:
     from shared.folders import save_folder
+    from shared.quality import normalize_quality, quality_ladder
     from shared.settings import APPLE_MUSIC_DECRYPT_DEFAULTS, INTEGER_RANGES
 
 
@@ -32,7 +34,15 @@ TOKENS = {
     "Quality": "audio_info",
     "Tag": "tag",
 }
-CODEC_PRIORITY = ["alac", "ec3", "ac3", "aac"]
+CODEC_PRIORITY = ["alac", "aac", "aac-legacy"]
+QUALITY_TO_AMD_CODEC = {
+    "ATMOS": "ec3",
+    "ALAC": "alac",
+    "AAC-BINAURAL": "aac-binaural",
+    "AAC-DOWNMIX": "aac-downmix",
+    "AAC": "aac",
+    "AAC-LC": "aac-legacy",
+}
 VIDEO_TOKENS = {
     "VideoName": "title",
     "ArtistName": "artist",
@@ -53,20 +63,38 @@ def template(value, tokens=TOKENS):
     return re.sub(r"\{([^{}]+)\}", lambda match: "{" + tokens[match[1]] + "}", value)
 
 
-def codec_for(request):
-    quality = request.get("quality", "ALAC").upper()
-    if quality == "ALAC":
-        return "alac"
-    if quality == "ATMOS":
-        return "ec3"
-    codec = request["settings"].get("aac-type", "aac-lc").lower()
-    if codec in {"aac", "aac-lc"}:
-        return "aac"
-    if codec in {"aac-binaural", "aac-downmix"}:
+def codec_for_quality(quality):
+    canonical = normalize_quality(quality)
+    codec = QUALITY_TO_AMD_CODEC.get(canonical)
+    if codec:
         return codec
     raise BackendError(
-        "unsupported_quality", "Wrapper Lite does not support this AAC selection."
+        "unsupported_quality", "Wrapper Lite does not support this audio quality."
     )
+
+
+def codec_for(request):
+    canonical = normalize_quality(request.get("quality", "ALAC"), request.get("settings"))
+    return codec_for_quality(canonical)
+
+
+def folder_for_quality(settings, quality):
+    canonical = normalize_quality(quality, settings)
+    key = {"ALAC": "alac-save-folder", "ATMOS": "atmos-save-folder"}.get(
+        canonical, "aac-save-folder"
+    )
+    return save_folder(settings, key)
+
+
+def codec_priority_for(quality, settings=None):
+    order = []
+    for item in quality_ladder(quality, settings):
+        amd_codec = QUALITY_TO_AMD_CODEC[item]
+        if amd_codec not in order:
+            order.append(amd_codec)
+        if amd_codec == "ec3" and "ac3" not in order:
+            order.append("ac3")
+    return order
 
 
 def parse_endpoint(settings):
@@ -131,9 +159,9 @@ def translate_settings(request):
     album = template(naming.get("album-folder-format", "{AlbumName}"))
     playlist = template(naming.get("playlist-folder-format", "{PlaylistName}"))
     name = template(naming.get("song-file-format") or "{SongNumber}. {SongName}")
-    codec = codec_for(request)
-    key = {"alac": "alac-save-folder", "ec3": "atmos-save-folder"}.get(codec, "aac-save-folder")
-    folder = save_folder(settings, key)
+    requested_quality = normalize_quality(request.get("quality", "ALAC"), settings)
+    codec = codec_for_quality(requested_quality)
+    folder = folder_for_quality(settings, requested_quality)
     limit = int(settings.get("limit-max") or 200)
     if limit < 1:
         raise BackendError(
@@ -153,8 +181,8 @@ def translate_settings(request):
         "download": {
             "parallelNum": 1,
             "maxRunningTasks": 1,
-            "codecAlternative": True,
-            "codecPriority": [codec] + [item for item in CODEC_PRIORITY if item != codec],
+            "codecAlternative": False,
+            "codecPriority": codec_priority_for(requested_quality, settings),
             "streamDecrypt": bool(settings["amd-stream-decrypt"]),
             "lowMemory": bool(settings["amd-low-memory"]),
             "resumeDownload": bool(settings["amd-resume-download"]),

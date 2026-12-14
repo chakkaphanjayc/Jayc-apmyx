@@ -180,11 +180,33 @@ def install(local_package=None):
     if not disk.exists():
         shutil.copyfile(RUNTIME / "package" / "qemu" / "data.img", disk)
     disk.chmod(0o600)
-    build_initramfs(RUNTIME / "package" / "qemu" / "lite-initramfs.cpio.gz", SCRIPTS / "qemu" / "init",
+    init_script = SCRIPTS / "qemu" / "init"
+    build_initramfs(RUNTIME / "package" / "qemu" / "lite-initramfs.cpio.gz", init_script,
                     RUNTIME / "apmyx-initramfs.cpio.gz")
     (RUNTIME / "installed.json").write_text(json.dumps({
-        "revision": manifest["revision"], "sha256": package["sha256"], "platform": platform_key(),
+        "revision": manifest["revision"], "sha256": package["sha256"],
+        "platform": platform_key(), "init_sha256": hash_file(init_script),
     }), encoding="utf-8")
+
+
+def ensure_initramfs():
+    """Rebuild apmyx-initramfs.cpio.gz if scripts/wrappers/qemu/init changed since install."""
+    original = RUNTIME / "package" / "qemu" / "lite-initramfs.cpio.gz"
+    init_script = SCRIPTS / "qemu" / "init"
+    installed_path = RUNTIME / "installed.json"
+    if not (original.is_file() and init_script.is_file() and installed_path.is_file()):
+        return
+    try:
+        meta = json.loads(installed_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    current_hash = hash_file(init_script)
+    dest = RUNTIME / "apmyx-initramfs.cpio.gz"
+    if meta.get("init_sha256") == current_hash and dest.is_file():
+        return
+    build_initramfs(original, init_script, dest)
+    meta["init_sha256"] = current_hash
+    installed_path.write_text(json.dumps(meta), encoding="utf-8")
 
 
 def acceleration(requested):
@@ -300,6 +322,7 @@ def running_process():
 
 def start(http_port, accel, login=False):
     assert_port_available(http_port)
+    ensure_initramfs()
     monitor_port = free_port(http_port)
     serial_port = free_port(http_port, monitor_port)
     arguments = qemu_arguments(http_port, monitor_port, acceleration(accel), login, serial_port)
@@ -308,10 +331,14 @@ def start(http_port, accel, login=False):
         process = subprocess.Popen(arguments, env=qemu_environment(), stdin=subprocess.DEVNULL,
                                    stdout=out, stderr=err, start_new_session=True)
     time.sleep(0.2)
-    (RUNTIME / "process.json").write_text(json.dumps({
-        "pid": process.pid, "identity": process_identity(process.pid),
-        "http_port": http_port, "monitor_port": monitor_port,
-    }), encoding="utf-8")
+    state_path = RUNTIME / "process.json"
+    if process.poll() is None:
+        state_path.write_text(json.dumps({
+            "pid": process.pid, "identity": process_identity(process.pid),
+            "http_port": http_port, "monitor_port": monitor_port,
+        }), encoding="utf-8")
+    else:
+        state_path.unlink(missing_ok=True)
     process.serial_port = serial_port
     return process
 
@@ -395,12 +422,30 @@ def serial_lines(connection, timeout):
             yield line.decode("utf-8", errors="replace")
 
 
+def _startup_failure_detail():
+    snippets = []
+    for name in ("service-error.log", "service-output.log"):
+        path = RUNTIME / name
+        if not path.is_file():
+            continue
+        try:
+            lines = [line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+        except OSError:
+            continue
+        if lines:
+            snippets.append(f"[{name}] {lines[-1][:200]}")
+    return (" Last log: " + "; ".join(snippets)) if snippets else ""
+
+
 def wait_ready(http_port, timeout=300):
     deadline, next_update = time.time() + timeout, 0
     while time.time() < deadline:
         state = running_process()
         if not state:
-            raise SetupError("QEMU exited during startup. Check service-error.log in the QEMU runtime folder.")
+            raise SetupError(
+                "QEMU exited during startup. Check service-error.log and service-output.log in the QEMU runtime folder."
+                + _startup_failure_detail()
+            )
         ready, authenticated = wrapper_status(http_port)
         if ready:
             return authenticated

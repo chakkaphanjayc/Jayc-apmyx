@@ -170,7 +170,11 @@ class QemuInstance:
                 except Exception:
                     pass
                 await asyncio.sleep(2)
-        raise QemuCrashedException("timed out waiting for wrapper {} to become ready".format("manager" if _manager_mode(cfg) else "lite"))
+        stderr = "\n".join(self._stderr_tail or ())
+        suffix = (":\n" + stderr[-2000:]) if stderr else ""
+        raise QemuCrashedException(
+            "timed out waiting for wrapper {} to become ready{}".format("manager" if _manager_mode(cfg) else "lite", suffix)
+        )
 
     async def run_login(self, loop: asyncio.AbstractEventLoop) -> int:
         """Launch wrapper-lite in one-shot login mode with interactive console stdio."""

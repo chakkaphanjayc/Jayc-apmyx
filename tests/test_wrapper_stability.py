@@ -212,6 +212,90 @@ class WrapperStabilityTests(unittest.TestCase):
 
             asyncio.run(scenario())
 
+    def test_status_surfaces_guest_and_qemu_logs_when_qemu_exits_with_code_0(self):
+        mgr = WrapperAuthManager(http_port=12340)
+        sq = FakeSetupQemu(self.runtime)
+        sq._running_proc = {"pid": 4321, "http_port": 12340}
+        sq._status = (True, True)
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        mgr._process = fake_proc
+
+        with patch("web.wrapper_auth._load_setup_qemu", return_value=sq), \
+                patch("web.wrapper_auth._default_accel", return_value="tcg"):
+            ready = mgr.status()
+            self.assertEqual(ready["state"], "ready")
+
+            # Simulate guest service failure triggering poweroff (QEMU exit code 0)
+            fake_proc.poll.return_value = 0
+            sq._running_proc = None
+            sq._status = (False, False)
+            (self.runtime / "service-error.log").write_text("qemu-system-x86_64: warning: tcg slow\n", encoding="utf-8")
+            (self.runtime / "service-output.log").write_text(
+                "[apmyx] service-exited code=137\n"
+                "[apmyx] service-failed code=137\n"
+                "[apmyx] shutting-down\n"
+                "reboot: Power down\n",
+                encoding="utf-8",
+            )
+            stopped = mgr.status()
+            self.assertEqual(stopped["state"], "error")
+            self.assertFalse(stopped["running"])
+            self.assertIn("exit code 0", stopped["error"])
+            self.assertIn("[apmyx] service-failed code=137", stopped["error"])
+            self.assertTrue(any("service-error.log" in line for line in stopped["details"]))
+            self.assertTrue(any("service-output.log" in line for line in stopped["details"]))
+
+    def test_run_start_reaps_exited_process_and_surfaces_logs_on_startup_failure(self):
+        mgr = WrapperAuthManager(http_port=12340)
+        sq = FakeSetupQemu(self.runtime)
+        sq._installed = True
+        sq._running_proc = None
+        sq._status = (False, False)
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = 0
+        sq.start = MagicMock(return_value=fake_proc)
+
+        def fail_wait(port, timeout=300):
+            (self.runtime / "service-output.log").write_text(
+                "[apmyx] session-disk-failed\nreboot: Power down\n",
+                encoding="utf-8",
+            )
+            raise setup_qemu.SetupError("QEMU exited during startup.")
+
+        sq.wait_ready = fail_wait
+
+        with patch("web.wrapper_auth._load_setup_qemu", return_value=sq), \
+                patch("web.wrapper_auth._default_accel", return_value="tcg"):
+            mgr._run_start()
+            snap = mgr.status()
+
+        self.assertEqual(snap["state"], "error")
+        self.assertEqual(snap["message"], "Wrapper Lite failed to start.")
+        self.assertIn("exit code 0", snap["error"])
+        self.assertIn("[apmyx] session-disk-failed", snap["error"])
+        self.assertTrue(any("[apmyx] session-disk-failed" in line for line in snap["details"]))
+
+    def test_run_start_uses_extended_timeout_in_tcg_mode(self):
+        mgr = WrapperAuthManager(http_port=12340)
+        sq = FakeSetupQemu(self.runtime)
+        sq._installed = True
+        sq._running_proc = None
+        sq._status = (False, False)
+        observed_timeouts = []
+
+        def record_wait(port, timeout=300):
+            observed_timeouts.append(timeout)
+            return True
+
+        sq.wait_ready = record_wait
+
+        with patch("web.wrapper_auth._load_setup_qemu", return_value=sq), \
+                patch("web.wrapper_auth._default_accel", return_value="tcg"):
+            mgr._run_start()
+
+        self.assertEqual(observed_timeouts, [300])
+
 
 if __name__ == "__main__":
     unittest.main()

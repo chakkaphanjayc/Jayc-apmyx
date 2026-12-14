@@ -133,6 +133,33 @@ class WrapperLiteQemuPosixTests(unittest.TestCase):
                 with self.assertRaisesRegex(setup_qemu.SetupError, "brew install qemu"):
                     setup_qemu.qemu_binary()
 
+    def test_init_script_retries_service_with_bounded_restarts_and_waits_for_vda(self):
+        init_text = (ROOT / "scripts/wrappers/qemu/init").read_text(encoding="utf-8")
+        self.assertIn('while [ "$attempt" -le 30 ]', init_text)
+        self.assertIn("[apmyx] service-exited code=$service_status", init_text)
+        self.assertIn("[apmyx] service-restarting attempt=$restart_count", init_text)
+        self.assertIn("[apmyx] service-failed code=$service_status", init_text)
+        self.assertIn('if [ "$shutting_down" -ne 0 ]; then', init_text)
+
+    def test_ensure_initramfs_rebuilds_when_init_changes(self):
+        runtime = self.root / "runtime"
+        pkg_qemu = runtime / "package" / "qemu"
+        pkg_qemu.mkdir(parents=True)
+        original = pkg_qemu / "lite-initramfs.cpio.gz"
+        original.write_bytes(gzip.compress(b"upstream-cpio"))
+        installed_path = runtime / "installed.json"
+        installed_path.write_text('{"revision":"1","sha256":"abc","platform":"linux-x86_64","init_sha256":"stale"}', encoding="utf-8")
+
+        with patch.object(setup_qemu, "RUNTIME", runtime):
+            setup_qemu.ensure_initramfs()
+
+        dest = runtime / "apmyx-initramfs.cpio.gz"
+        self.assertTrue(dest.is_file())
+        content = gzip.decompress(dest.read_bytes())
+        self.assertIn(b"service-exited", content)
+        expected_hash = setup_qemu.hash_file(ROOT / "scripts/wrappers/qemu/init")
+        self.assertIn(expected_hash, installed_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

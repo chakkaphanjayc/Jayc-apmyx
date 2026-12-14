@@ -596,6 +596,24 @@ class SharedTaggingTests(unittest.TestCase):
                 records = [json.loads(line) for line in output.getvalue().splitlines()]
                 self.assertEqual(len(records[-1]["result"]["artifacts"]), 1)
 
+    def test_legacy_all_skipped_existing_sets_skipped_existing_count(self):
+        request, _ = self.events("legacy")
+        output = io.StringIO()
+
+        def download(req, events):
+            events.emit(
+                "progress",
+                data={"type": "track_skip", "name": "SKAVLA", "reason": "Already exists"},
+            )
+            return {"Success": 1, "Error": 0}
+
+        with patch("backend.bridge.adapter_for", return_value=Mock(run=download)):
+            self.assertEqual(dispatch(request, output), 0)
+        records = [json.loads(line) for line in output.getvalue().splitlines()]
+        result = records[-1]["result"]
+        self.assertEqual(result["artifacts"], [])
+        self.assertEqual(result["skipped_existing"], 1)
+
     def test_gamdl_existing_skip_cannot_hide_an_untagged_new_file(self):
         request, _ = self.events("wrapper-v2")
         output = io.StringIO()

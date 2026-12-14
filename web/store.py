@@ -886,6 +886,8 @@ class Store:
                 )
                 item["actual_quality"] = (result_details or {}).get("actual_quality")
                 item["downgraded_from"] = (result_details or {}).get("downgraded_from")
+                item["result_details"] = result_details
+                item["already_exists"] = bool((result_details or {}).get("already_exists"))
                 result.append(item)
             return result
 

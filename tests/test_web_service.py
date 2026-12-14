@@ -91,6 +91,77 @@ class PublicationTests(unittest.TestCase):
                 service._run_job(service.store.claim_job())
                 self.assertEqual(service.store.job_state(job_id), "failed")
 
+    def test_already_exists_skipped_completes_without_verification_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            root.mkdir()
+            with patch.dict(os.environ, {"APMYX_MUSIC_DIR": str(root), "APMYX_REQUIRE_MOUNT": "0"}):
+                store = Store(Path(tmp) / "state.sqlite3")
+                watch_id = store.create_watch("https://music.apple.com/jp/playlist/mix/pl.1", "catalog", "Mix", 900, {})
+                store.request_poll(watch_id, backfill=True)
+                store.observe_snapshot(
+                    store.get_watch(watch_id),
+                    [{"id": "1845769678", "name": "SKAVLA", "url": "https://music.apple.com/jp/album/skavla/1845769674?i=1845769678"}],
+                )
+                service = WebService(
+                    store,
+                    bridge_runner=lambda _: {
+                        "completed": 0,
+                        "skipped": ["SKAVLA"],
+                        "artifacts": [],
+                        "requested_quality": "ALAC",
+                        "actual_quality": "ALAC",
+                    },
+                )
+                job = store.claim_job()
+                service._run_job(job)
+                saved = store.get_job(job["id"])
+                self.assertEqual(saved["state"], "complete")
+                self.assertIsNone(saved["error"])
+                self.assertTrue(saved["already_exists"])
+                self.assertEqual(saved["result_details"]["skipped"], ["SKAVLA"])
+                self.assertEqual(saved["result_details"]["status_note"], "Already exists")
+
+                # Legacy-style skipped_existing result without skipped list
+                legacy_job_id = store.enqueue({"url": "https://music.apple.com/jp/song/1", "quality": "ALAC"})
+                service_legacy = WebService(
+                    store,
+                    bridge_runner=lambda _: {
+                        "Success": 1,
+                        "Error": 0,
+                        "skipped_existing": 1,
+                        "artifacts": [],
+                    },
+                )
+                service_legacy._run_job(store.claim_job())
+                legacy_saved = store.get_job(legacy_job_id)
+                self.assertEqual(legacy_saved["state"], "complete")
+                self.assertTrue(legacy_saved["already_exists"])
+                self.assertEqual(legacy_saved["result_details"]["skipped_count"], 1)
+
+    def test_empty_artifacts_without_skip_fails_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "music"
+            root.mkdir()
+            outside = Path(tmp) / "outside.m4a"
+            outside.write_bytes(b"audio")
+            empty_file = root / "empty.m4a"
+            empty_file.write_bytes(b"")
+            with patch.dict(os.environ, {"APMYX_MUSIC_DIR": str(root), "APMYX_REQUIRE_MOUNT": "0"}):
+                for payload in (
+                    {"artifacts": []},
+                    {"completed": 1, "skipped": ["Track"], "artifacts": []},
+                    {"artifacts": [{"path": str(outside)}]},
+                    {"artifacts": [{"path": str(empty_file)}]},
+                ):
+                    store = Store(Path(tmp) / f"state-{id(payload)}.sqlite3")
+                    service = WebService(store, bridge_runner=lambda _, p=payload: p)
+                    job_id = store.enqueue({})
+                    service._run_job(store.claim_job())
+                    saved = store.get_job(job_id)
+                    self.assertEqual(saved["state"], "failed")
+                    self.assertEqual(saved["error_details"]["code"], "verification_failed")
+
     def test_expired_session_is_labeled(self):
         self.assertIn("Authentication required", WebService._friendly_error(RuntimeError("401")))
 

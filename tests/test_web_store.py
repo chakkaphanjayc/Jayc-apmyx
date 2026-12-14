@@ -398,6 +398,35 @@ class WatchStoreTests(unittest.TestCase):
         self.assertIn("101", status["watchlisted_track_ids"])
         self.assertIn("song:101", status["watchlisted_keys"])
 
+    def test_already_exists_result_details_and_watch_delivered(self):
+        self.store.request_poll(self.watch_id, backfill=True)
+        self.store.observe_snapshot(self.store.get_watch(self.watch_id), [TRACK_A], now=1000.0)
+        job = self.store.claim_job(now=1001.0)
+        self.store.finish_job(
+            job["id"],
+            True,
+            now=1002.0,
+            quality_info={
+                "requested_quality": "ALAC",
+                "actual_quality": "ALAC",
+                "downgraded_from": None,
+                "already_exists": True,
+                "skipped": ["First track"],
+                "skipped_count": 1,
+                "status_note": "Already exists",
+            },
+        )
+        saved = self.store.get_job(job["id"])
+        self.assertEqual(saved["state"], "complete")
+        self.assertTrue(saved["already_exists"])
+        self.assertEqual(saved["result_details"]["skipped"], ["First track"])
+        with self.store.connect() as db:
+            delivered = db.execute(
+                "SELECT delivered FROM watch_tracks WHERE watch_id=? AND track_id=?",
+                (self.watch_id, TRACK_A["id"]),
+            ).fetchone()["delivered"]
+        self.assertEqual(delivered, 1002.0)
+
 
 if __name__ == "__main__":
     unittest.main()

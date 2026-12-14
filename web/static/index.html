@@ -1915,14 +1915,15 @@ function renderJobRow(job){
   const qBadge=formatQualityBadge(job);
   if(qBadge)titleRow.append(el("span",qBadge.text,qBadge.cls));
   const waiting=isRetryWaiting(job);
-  const stLabel=waiting?"waiting to retry":job.state;
+  const stLabel=waiting?"waiting to retry":(job.state==="complete"&&job.already_exists)?"already exists":job.state;
   const stCls=job.state==="complete"?"pill ok":waiting?"pill warn":job.state==="failed"?"pill error":"pill";
   titleRow.append(el("span",stLabel,stCls));info.append(titleRow);
   const maxAttempts=job.max_attempts||currentSettings["queue-max-attempts"]||3;
   const retryBase=currentSettings["queue-retry-interval"]||60;
   const retryMult=currentSettings["queue-retry-multiplier"]||2;
   const attemptText=`${job.state} · attempt ${job.attempts} / ${maxAttempts}`;
-  const errSummary=job.error?(job.error.length>120?`${job.error.slice(0,117)}…`:job.error):"";
+  const skipSummary=job.already_exists?(job.result_details?.skipped?.length?`Already exists (${job.result_details.skipped.join(", ")})`:"Already exists on disk"):"";
+  const errSummary=job.error?(job.error.length>120?`${job.error.slice(0,117)}…`:job.error):skipSummary;
   const subParts=[request.artist,attemptText,errSummary];
   const metaEl=el("div",subParts.filter(Boolean).join(" · "),"meta");
   if(waiting&&retryTimestamp(job)>0){

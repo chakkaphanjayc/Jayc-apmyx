@@ -1767,6 +1767,14 @@ async def direct_download(payload: DownloadRequest):
                     and p.suffix.lower() in {".m4a", ".mp3", ".flac", ".mp4", ".mov", ".lrc", ".ttml"}
                 ]
             if not files:
+                if isinstance(result, dict) and (
+                    result.get("skipped") or result.get("skipped_existing")
+                ):
+                    raise BackendError(
+                        "download_failed",
+                        "All selected tracks were skipped (already exist) and no downloadable files were produced.",
+                        False,
+                    )
                 raise BackendError("download_failed", "No downloadable files were produced.", False)
             total_bytes = sum(file_path.stat().st_size for file_path in files)
             if len(files) > MAX_DIRECT_DOWNLOAD_FILES or total_bytes > MAX_DIRECT_DOWNLOAD_BYTES:

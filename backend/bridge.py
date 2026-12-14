@@ -58,6 +58,8 @@ def dispatch(request, output=None):
                     "invalid_response",
                     "Downloader did not hand every completed file to the shared tagger. Rebuild the backend.",
                 )
+            if events.progress.skipped_existing and "skipped_existing" not in result:
+                result["skipped_existing"] = events.progress.skipped_existing
             result["artifacts"] = list(events.tagger.completed.values())
         events.emit("complete", success=True, result=result)
         return 0

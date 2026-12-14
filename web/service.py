@@ -460,13 +460,34 @@ class WebService:
             for item in artifacts
             if isinstance(item, dict)
         ]
+        skipped_raw = result.get("skipped") if isinstance(result, dict) else None
+        skipped_names = (
+            [str(item) for item in skipped_raw if item]
+            if isinstance(skipped_raw, list)
+            else []
+        )
+        skipped_existing = int(
+            (result.get("skipped_existing") if isinstance(result, dict) else 0) or 0
+        )
+        completed_count = (
+            int(result["completed"] or 0)
+            if isinstance(result, dict)
+            and "completed" in result
+            and result["completed"] is not None
+            else None
+        )
+        already_exists = (
+            not published
+            and completed_count in (None, 0)
+            and (bool(skipped_names) or skipped_existing > 0)
+        )
         root = music_dir().resolve()
         verified = bool(published) and all(
             path and Path(path).resolve().is_relative_to(root)
             and Path(path).is_file() and Path(path).stat().st_size > 0
             for path in published
         )
-        if not verified:
+        if not verified and not already_exists:
             msg = "The bridge did not report a published audio file that could be verified."
             self.store.finish_job(
                 job["id"],
@@ -494,14 +515,22 @@ class WebService:
             (result.get("downgraded_from") if isinstance(result, dict) else None)
             or (req_quality if actual_quality != req_quality else None)
         )
+        quality_info = {
+            "requested_quality": req_quality,
+            "actual_quality": actual_quality,
+            "downgraded_from": downgraded_from,
+        }
+        if already_exists:
+            quality_info["already_exists"] = True
+            quality_info["status_note"] = "Already exists"
+        if skipped_names or skipped_existing > 0:
+            if skipped_names:
+                quality_info["skipped"] = skipped_names
+            quality_info["skipped_count"] = len(skipped_names) or skipped_existing
         self.store.finish_job(
             job["id"],
             True,
-            quality_info={
-                "requested_quality": req_quality,
-                "actual_quality": actual_quality,
-                "downgraded_from": downgraded_from,
-            },
+            quality_info=quality_info,
         )
 
     @staticmethod

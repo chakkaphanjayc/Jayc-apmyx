@@ -23,6 +23,7 @@ from typing import Optional
 import httpx
 from applemusicdecrypt.services import it
 from applemusicdecrypt.services import notify
+from applemusicdecrypt.services import publish
 from applemusicdecrypt.services import is_bridge_error
 
 from applemusicdecrypt.api import WebAPI
@@ -554,6 +555,8 @@ class Ripper:
             else:
                 os.replace(part_path, final_path)
                 ok = final_path.stat().st_size > 0
+                if ok:
+                    publish(str(final_path), task.metadata)
 
             if not ok:
                 if it(Config).download.failedSongNotPassIntegrityCheck:
@@ -645,6 +648,8 @@ class Ripper:
             else:
                 os.replace(part_path, final_path)
                 ok = final_path.stat().st_size > 0
+                if ok:
+                    publish(str(final_path), task.metadata)
 
             if not ok:
                 if it(Config).download.failedSongNotPassIntegrityCheck:

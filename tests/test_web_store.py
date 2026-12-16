@@ -485,6 +485,43 @@ class WatchStoreTests(unittest.TestCase):
         err_ids = self.store.list_job_ids(tab="errors")
         self.assertEqual(err_ids, [(j_err, "failed")])
 
+    def test_malformed_job_json_does_not_crash_queries_or_stall_claim(self):
+        bad_id = self.store.enqueue({"url": "https://music.apple.com/us/song/bad/1", "quality": "ALAC"})
+        good_id = self.store.enqueue({"url": "https://music.apple.com/us/song/good/2", "quality": "ALAC", "title": "Good"})
+        with self.store.connect() as db:
+            db.execute(
+                """UPDATE jobs
+                   SET request_json='{not-json', error_details_json='["bad"]', result_details_json='123'
+                   WHERE id=?""",
+                (bad_id,),
+            )
+
+        listed = self.store.list_jobs(limit=0)
+        self.assertEqual(len(listed), 2)
+        queried = self.store.query_jobs(limit=0, offset=0, tab="all")
+        self.assertEqual(queried["total"], 2)
+        searched_ids = self.store.list_job_ids(tab="all", query="good")
+        self.assertEqual(searched_ids, [(good_id, "pending")])
+
+        claimed = self.store.claim_job()
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["id"], good_id)
+        self.assertEqual(self.store.job_state(bad_id), "failed")
+
+    def test_finish_job_handles_non_numeric_retry_settings(self):
+        job_id = self.store.enqueue({"url": "https://music.apple.com/us/song/retry/3", "quality": "ALAC"})
+        self.store.claim_job()
+        self.store.finish_job(
+            job_id,
+            False,
+            "temporary error",
+            retryable=True,
+            max_attempts="bad",
+            retry_delay="",
+            retry_multiplier=None,
+        )
+        self.assertEqual(self.store.job_state(job_id), "pending")
+
 
 if __name__ == "__main__":
     unittest.main()

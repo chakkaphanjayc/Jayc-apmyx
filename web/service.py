@@ -203,6 +203,7 @@ class WebService:
         self._queued_watches = set()
         self._watch_pool = None
         self._last_worker_error = None
+        self._started = False
 
     def health_status(self, now=None):
         cfg = load_settings()
@@ -262,8 +263,10 @@ class WebService:
 
     def start(self):
         if self._thread and self._thread.is_alive():
+            self._started = True
             return
         self._stop.clear()
+        self._started = True
         if self._watch_pool is None:
             self._watch_pool = ThreadPoolExecutor(
                 max_workers=2, thread_name_prefix="apmyx-watch-scan"
@@ -274,6 +277,7 @@ class WebService:
         self._thread.start()
 
     def stop(self):
+        self._started = False
         self._stop.set()
         self._wake.set()
         if self._thread:
@@ -283,6 +287,9 @@ class WebService:
             self._watch_pool = None
 
     def wake(self):
+        if self._started and not self._stop.is_set() and not (self._thread and self._thread.is_alive()):
+            LOGGER.warning("Background worker thread was not alive on wake(); restarting.")
+            self.start()
         self._wake.set()
 
     def _scan_watch(self, watch) -> bool:
@@ -412,7 +419,16 @@ class WebService:
                             self._workers.discard(target_job["id"])
                         self.wake()
 
-                threading.Thread(target=_worker, daemon=True).start()
+                try:
+                    threading.Thread(target=_worker, daemon=True).start()
+                except Exception as exc:
+                    with self._active_lock:
+                        self._workers.discard(job["id"])
+                    LOGGER.exception("Failed to start worker thread for job %s", job.get("id"))
+                    try:
+                        self._fail(job, exc, stage="worker")
+                    except Exception:
+                        LOGGER.exception("Failed to record thread start error for job %s", job.get("id"))
         for watch in self.store.due_watches(now=now):
             if self._stop.is_set():
                 break
@@ -449,8 +465,12 @@ class WebService:
         except OSError as exc:
             self._fail(job, BackendError("music_unavailable", str(exc), True), stage="preflight")
             return
-        request = job["request"]
-        base_settings = request.get("settings") or {}
+        request = job.get("request")
+        if not isinstance(request, dict):
+            request = {}
+        base_settings = request.get("settings")
+        if not isinstance(base_settings, dict):
+            base_settings = {}
         if AUTO_DOWNGRADE_QUALITY_KEY in base_settings:
             auto_downgrade = bool(base_settings.get(AUTO_DOWNGRADE_QUALITY_KEY))
         else:

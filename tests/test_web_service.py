@@ -701,3 +701,47 @@ class LiveQueueResilienceTests(unittest.TestCase):
                 self.assertTrue(st["quiet_hours_paused"])
                 self.assertEqual(st["max_parallel"], 3)
                 self.assertEqual(st["active_downloads"], 0)
+
+    def test_wake_restarts_dead_worker_when_started_and_poison_job_does_not_stall_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            music = root / "music"
+            music.mkdir()
+            with patch.dict(
+                os.environ,
+                {"APMYX_DATA_DIR": str(state), "APMYX_MUSIC_DIR": str(music)},
+                clear=False,
+            ):
+                store = Store(state / "state.sqlite3")
+                bad_id = store.enqueue({"url": "https://music.apple.com/us/song/bad/1"})
+                good_id = store.enqueue({"url": "https://music.apple.com/us/song/good/2"})
+                with store.connect() as db:
+                    db.execute("UPDATE jobs SET request_json='not-json' WHERE id=?", (bad_id,))
+
+                out_file = music / "ALAC" / "song.m4a"
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                out_file.write_bytes(b"audio")
+
+                done = threading.Event()
+
+                def runner(req):
+                    done.set()
+                    return {"artifacts": [{"path": str(out_file)}]}
+
+                service = WebService(store, bridge_runner=runner)
+                service.start()
+                try:
+                    self.assertTrue(done.wait(timeout=3.0))
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and store.job_state(good_id) != "complete":
+                        time.sleep(0.05)
+                    self.assertEqual(store.job_state(good_id), "complete")
+                    self.assertEqual(store.job_state(bad_id), "failed")
+
+                    # Simulate a dead worker thread after start(); wake() should restart it.
+                    service._thread = None
+                    service.wake()
+                    self.assertTrue(service._thread is not None and service._thread.is_alive())
+                finally:
+                    service.stop()

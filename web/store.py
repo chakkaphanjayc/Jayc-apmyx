@@ -24,6 +24,18 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _parse_json_dict(raw):
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _profile(settings):
     profile = {
         key: value
@@ -707,7 +719,7 @@ class Store:
                 "SELECT request_json FROM jobs WHERE state IN ('pending','running')"
             ).fetchall()
             for row in rows:
-                req = json.loads(row["request_json"])
+                req = _parse_json_dict(row["request_json"])
                 if (
                     req.get("url") == url
                     and (req.get("quality") or "ALAC") == (quality or "ALAC")
@@ -720,27 +732,60 @@ class Store:
         now = time.time() if now is None else now
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                """SELECT * FROM jobs WHERE state='pending' AND available_at<=?
-                   ORDER BY created LIMIT 1""",
-                (now,),
-            ).fetchone()
-            if row is None:
-                return None
-            db.execute(
-                "UPDATE jobs SET state='running',attempts=attempts+1,updated=? WHERE id=?",
-                (now, row["id"]),
-            )
-            result = dict(row)
-            result["attempts"] += 1
-            result["request"] = json.loads(result.pop("request_json"))
-            return result
+            while True:
+                row = db.execute(
+                    """SELECT * FROM jobs WHERE state='pending' AND available_at<=?
+                       ORDER BY created LIMIT 1""",
+                    (now,),
+                ).fetchone()
+                if row is None:
+                    return None
+                raw_req = row["request_json"]
+                try:
+                    parsed_req = json.loads(raw_req) if isinstance(raw_req, str) else raw_req
+                except (TypeError, ValueError):
+                    parsed_req = None
+                if not isinstance(parsed_req, dict):
+                    db.execute(
+                        """UPDATE jobs
+                           SET state='failed', error=?, error_details_json=?, updated=?
+                           WHERE id=?""",
+                        (
+                            "Invalid job request payload.",
+                            _json({
+                                "message": "Invalid job request payload.",
+                                "code": "invalid_job_request",
+                                "timestamp": now,
+                            }),
+                            now,
+                            row["id"],
+                        ),
+                    )
+                    continue
+                db.execute(
+                    "UPDATE jobs SET state='running',attempts=attempts+1,updated=? WHERE id=?",
+                    (now, row["id"]),
+                )
+                result = dict(row)
+                result["attempts"] += 1
+                result.pop("request_json", None)
+                result["request"] = parsed_req
+                return result
 
     def finish_job(self, job_id, success, error=None, retryable=False, skipped=False, max_attempts=MAX_JOB_ATTEMPTS, retry_delay=60, retry_multiplier=2, now=None, error_details=None, quality_info=None):
         now = time.time() if now is None else now
-        limit = max(1, int(max_attempts or MAX_JOB_ATTEMPTS))
-        base_delay = max(10, int(retry_delay or 60))
-        multiplier = max(1, min(5, int(retry_multiplier or 2)))
+        try:
+            limit = max(1, int(max_attempts or MAX_JOB_ATTEMPTS))
+        except (TypeError, ValueError):
+            limit = MAX_JOB_ATTEMPTS
+        try:
+            base_delay = max(10, int(retry_delay or 60))
+        except (TypeError, ValueError):
+            base_delay = 60
+        try:
+            multiplier = max(1, min(5, int(retry_multiplier or 2)))
+        except (TypeError, ValueError):
+            multiplier = 2
         details_json = None
         result_details_json = _json(quality_info) if success and isinstance(quality_info, dict) else None
         if not success:
@@ -854,22 +899,11 @@ class Store:
     @staticmethod
     def _job_row(row):
         item = dict(row)
-        item["request"] = json.loads(item.pop("request_json"))
+        item["request"] = _parse_json_dict(item.pop("request_json", None))
         raw_details = item.pop("error_details_json", None)
-        if raw_details:
-            try:
-                item["error_details"] = json.loads(raw_details)
-            except ValueError:
-                item["error_details"] = None
-        else:
-            item["error_details"] = None
+        item["error_details"] = _parse_json_dict(raw_details) or None if raw_details else None
         raw_result_details = item.pop("result_details_json", None)
-        result_details = None
-        if raw_result_details:
-            try:
-                result_details = json.loads(raw_result_details)
-            except ValueError:
-                result_details = None
+        result_details = _parse_json_dict(raw_result_details) or None if raw_result_details else None
         item["requested_quality"] = (
             (result_details or {}).get("requested_quality")
             or item["request"].get("quality")
@@ -1092,7 +1126,7 @@ class Store:
                         "state": row["state"],
                         "error": row["error"],
                         "attempts": row["attempts"],
-                        "request": json.loads(row["request_json"]),
+                        "request": _parse_json_dict(row["request_json"]),
                     }
                     if not self._job_matches_query(item, q_lower):
                         continue

@@ -415,6 +415,20 @@ class WebApiP1Tests(unittest.TestCase):
         self.assertEqual(self.store.job_state(waiting_id), "cancelled")
         self.assertEqual(self.store.job_state(failed_id), "cancelled")
 
+    def test_jobs_limit_zero_tolerates_malformed_row_payloads(self):
+        job_id = self.store.enqueue({"url": "https://music.apple.com/us/song/bad/9", "settings": ["not-a-dict"]})
+        with self.store.connect() as db:
+            db.execute(
+                "UPDATE jobs SET error_details_json='[1,2]', result_details_json='\"bad\"' WHERE id=?",
+                (job_id,),
+            )
+        res = self.client.get("/api/jobs?limit=0", auth=self.auth)
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["jobs"][0]["id"], job_id)
+        self.assertEqual(data["jobs"][0]["max_attempts"], 3)
+
 
 class WebApiP2Tests(unittest.TestCase):
     def setUp(self):

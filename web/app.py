@@ -804,8 +804,13 @@ def _default_max_attempts() -> int:
 def _enrich_job(record: dict, default_max: int | None = None, compact: bool = False) -> dict:
     if default_max is None:
         default_max = _default_max_attempts()
-    request = record.get("request") or {}
-    job_settings = request.get("settings") or {}
+    request = record.get("request")
+    if not isinstance(request, dict):
+        request = {}
+        record["request"] = request
+    job_settings = request.get("settings")
+    if not isinstance(job_settings, dict):
+        job_settings = {}
     try:
         max_attempts = max(1, int(job_settings.get("queue-max-attempts") or default_max))
     except (TypeError, ValueError):

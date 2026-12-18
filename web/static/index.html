@@ -2686,12 +2686,15 @@ $("cat-apply-btn").onclick=async()=>{
   }
 };
 async function saveArtwork(item){try{const result=await api("/api/artwork",{method:"POST",body:JSON.stringify({item_id:item.id,artwork_url:item.artworkUrl})});alert(`Saved to ${result.path}`);}catch(e){alert(e.message);}}
+let lastWrapperAuthState="";let lastWrapperAuthPollAt=0;
 async function refreshWrapperAuth(){
+  lastWrapperAuthPollAt=Date.now();
   try{
     const activeWrapper=currentSettings.wrapper||"applemusicdecrypt";
     const pill=$("wrapper-pill"),rw=$("readiness-wrapper"),box=$("apple-auth-status"),warn=$("apple-auth-warning"),err=$("apple-auth-error"),logWrap=$("apple-auth-log-wrap"),logEl=$("apple-auth-details"),twofa=$("apple-2fa-form"),btn=$("apple-login-btn");
     if(activeWrapper!=="applemusicdecrypt"){
       const s=await api("/api/wrapper");
+      lastWrapperAuthState=s.online?"ready":"offline";
       const name=activeWrapper==="wrapper-v2"?"Wrapper v2":"Legacy Wrapper";
       const label=s.online?`${name} connected`:`${name} offline`;
       const cls=s.online?"pill ok":"pill error";
@@ -2704,6 +2707,7 @@ async function refreshWrapperAuth(){
       return;
     }
     const w=await api("/api/wrapper/auth-status");
+    lastWrapperAuthState=w.state||"";
     const busy=["installing","starting","logging_in"].includes(w.state);
     const label=w.authenticated?"Wrapper signed in":w.state==="awaiting_2fa"?"2FA required":busy?`Wrapper ${w.state}…`:w.running?"Wrapper: sign in":"Wrapper offline";
     const cls=w.authenticated?"pill ok":w.state==="error"?"pill error":"pill";
@@ -2737,7 +2741,7 @@ $("apple-2fa-form").onsubmit=async e=>{
 };
 async function refreshHealth(){try{const h=await api("/api/health");const text=h.music_mount_available?"/music ready":"/music unavailable";const cls=h.music_mount_available?"pill ok":"pill error";$("mount-status").textContent=text;$("mount-status").className=cls;if($("readiness-mount")){$("readiness-mount").textContent=text;$("readiness-mount").className=cls;}if(typeof h.pending_jobs==="number"){const badge=$("queue-badge");badge.textContent=String(h.pending_jobs);badge.classList.toggle("hidden",!h.pending_jobs);}if($("queue")?.classList.contains("active"))updateQueueStatusBanner(h);}catch(e){$("mount-status").textContent=e.message;}}
 $("favorite-status").textContent="Favorite Songs remains unavailable unless Apple exposes a verifiable account resource; title matching is intentionally not used.";
-refreshHealth();loadSettings().then(refreshWrapperAuth);loadFavorites();loadProfiles();refreshJobs();loadSuggestions();refreshCatalogStatus();setInterval(()=>{refreshHealth();refreshWrapperAuth();if($("queue").classList.contains("active")&&document.visibilityState!=="hidden")refreshJobs();if($("watchlists").classList.contains("active"))refreshWatches();},3000);
+refreshHealth();loadSettings().then(refreshWrapperAuth);loadFavorites();loadProfiles();refreshJobs();loadSuggestions();refreshCatalogStatus();setInterval(()=>{if(document.visibilityState!=="hidden"){refreshHealth();const onSettings=$("settings").classList.contains("active");if(onSettings||lastWrapperAuthState!=="ready"||Date.now()-lastWrapperAuthPollAt>=15000)refreshWrapperAuth();if($("queue").classList.contains("active"))refreshJobs();if($("watchlists").classList.contains("active"))refreshWatches();}},3000);
 </script>
 </body>
 </html>

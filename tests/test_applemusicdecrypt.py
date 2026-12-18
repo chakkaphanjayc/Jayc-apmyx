@@ -330,6 +330,35 @@ class AppleMusicDecryptContractTests(unittest.TestCase):
                 Adapter().status(snapshot({}))
         self.assertEqual(failure.exception.code, "missing_dependency")
 
+    def test_status_retries_transient_timeouts_and_fails_fast_on_connection_refused(self):
+        import requests
+
+        settings = snapshot({})
+        ok = Mock(status_code=200)
+        ok.json.return_value = {"code": 0, "data": {"regions": ["jp"]}}
+        with (
+            patch("backend.router.applemusicdecrypt.check_native"),
+            patch(
+                "backend.router.common.requests.get",
+                side_effect=[requests.ReadTimeout("slow1"), requests.ConnectTimeout("slow2"), ok],
+            ) as get,
+        ):
+            status = Adapter().status(settings, timeout=(5, 25), retries=2, retry_delay=0)
+        self.assertTrue(status["online"])
+        self.assertEqual(status["regions"], ["jp"])
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(get.call_args.kwargs["timeout"], (5, 25))
+
+        refused = requests.ConnectionError(
+            "HTTPConnectionPool(host='127.0.0.1', port=12340): Max retries exceeded "
+            "(Caused by NewConnectionError('[Errno 111] Connection refused'))"
+        )
+        with patch("backend.router.common.requests.get", side_effect=refused) as get_refused:
+            with self.assertRaises(BackendError) as failure:
+                http_json(settings["applemusicdecrypt-url"], "/status", timeout=(5, 25), retries=2, retry_delay=0)
+        self.assertEqual(failure.exception.code, "wrapper_unavailable")
+        self.assertEqual(get_refused.call_count, 1)
+
     def test_catalog_rejects_foreign_and_repeated_pagination(self):
         api = Mock()
         catalog = Catalog(api, "us", "en-US")

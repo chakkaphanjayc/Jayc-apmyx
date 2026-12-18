@@ -37,11 +37,18 @@ def check_native():
 
 
 class Adapter:
-    def status(self, settings):
+    def status(self, settings, *, timeout=(5, 25), retries=2, retry_delay=1.0):
         parse_endpoint(settings)
         headers = wrapper_headers(settings)
         check_native()
-        status = http_json(settings["applemusicdecrypt-url"], "/status", headers=headers)
+        status = http_json(
+            settings["applemusicdecrypt-url"],
+            "/status",
+            headers=headers,
+            timeout=timeout,
+            retries=retries,
+            retry_delay=retry_delay,
+        )
         if not isinstance(status, dict) or "code" not in status:
             raise BackendError(
                 "invalid_response", "Wrapper-lite returned a malformed status envelope."
@@ -82,8 +89,14 @@ class Adapter:
         }
 
     def run(self, request, events):
-        status = self.status(request["settings"])
-        if request["operation"] == "status":
+        is_status = request["operation"] == "status"
+        status = self.status(
+            request["settings"],
+            timeout=(3, 15) if is_status else (5, 25),
+            retries=1 if is_status else 2,
+            retry_delay=0.5 if is_status else 1.0,
+        )
+        if is_status:
             return status
         storefront_for(request, status["regions"])
         from .engine import execute

@@ -75,6 +75,7 @@ assert.match(script, /jobsRefreshInFlight/);
 assert.match(script, /compact:"1"/);
 assert.match(script, /loading="lazy"/);
 assert.match(script, /document\.visibilityState!=="hidden"/);
+assert.match(script, /lastWrapperAuthPollAt/);
 assert.match(html, /id="queue-status-banner"/);
 
 console.log("test_queue_split_frontend.mjs: ALL PASSED");

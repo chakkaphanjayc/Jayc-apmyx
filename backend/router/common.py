@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 import requests
@@ -251,40 +252,74 @@ def request_failure_reason(exc):
     return match[0].strip().rstrip(".") if match else type(exc).__name__
 
 
-def http_json(url, path, headers=None):
+def _is_transient_http_error(exc):
+    if isinstance(exc, requests.Timeout):
+        return True
+    if isinstance(exc, requests.ConnectionError):
+        msg = str(exc).lower()
+        if any(
+            token in msg
+            for token in (
+                "connection refused",
+                "actively refused",
+                "name or service not known",
+                "nodename nor servname",
+            )
+        ):
+            return False
+        return any(
+            token in msg
+            for token in (
+                "connection reset",
+                "remote end closed",
+                "remotedisconnected",
+                "broken pipe",
+                "aborted",
+            )
+        )
+    return False
+
+
+def http_json(url, path, headers=None, timeout=(3, 10), retries=0, retry_delay=0.5):
     parts = urlsplit(url)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise BackendError(
             "invalid_endpoint", "Wrapper endpoint must be an HTTP(S) URL."
         )
-    try:
-        options = {"timeout": (3, 10)}
-        if headers:
-            options.update(headers=headers, allow_redirects=False)
-        response = requests.get(url.rstrip("/") + path, **options)
-        if headers and 300 <= response.status_code < 400:
+    max_retries = max(0, int(retries or 0))
+    for attempt in range(max_retries + 1):
+        try:
+            options = {"timeout": timeout}
+            if headers:
+                options.update(headers=headers, allow_redirects=False)
+            response = requests.get(url.rstrip("/") + path, **options)
+            if headers and 300 <= response.status_code < 400:
+                raise BackendError(
+                    "invalid_endpoint", "Authenticated wrapper requests must not redirect."
+                )
+            if response.status_code in (401, 403):
+                raise BackendError(
+                    "authentication_required",
+                    "Check the wrapper API key or authenticate the wrapper externally.",
+                )
+            response.raise_for_status()
+            return response.json()
+        except requests.RequestException as exc:
+            if attempt < max_retries and _is_transient_http_error(exc):
+                if retry_delay and retry_delay > 0:
+                    time.sleep(retry_delay * (2**attempt))
+                continue
+            host = parts.netloc.rpartition("@")[2]
+            target = f"{parts.scheme}://{host}{parts.path.rstrip('/')}{path}"
             raise BackendError(
-                "invalid_endpoint", "Authenticated wrapper requests must not redirect."
-            )
-        if response.status_code in (401, 403):
+                "wrapper_unavailable",
+                f"The wrapper HTTP endpoint is unavailable ({target}: {request_failure_reason(exc)}).",
+                True,
+            ) from exc
+        except ValueError as exc:
             raise BackendError(
-                "authentication_required",
-                "Check the wrapper API key or authenticate the wrapper externally.",
-            )
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException as exc:
-        host = parts.netloc.rpartition("@")[2]
-        target = f"{parts.scheme}://{host}{parts.path.rstrip('/')}{path}"
-        raise BackendError(
-            "wrapper_unavailable",
-            f"The wrapper HTTP endpoint is unavailable ({target}: {request_failure_reason(exc)}).",
-            True,
-        ) from exc
-    except ValueError as exc:
-        raise BackendError(
-            "invalid_response", "The wrapper returned invalid JSON."
-        ) from exc
+                "invalid_response", "The wrapper returned invalid JSON."
+            ) from exc
 
 
 def terminate_tree(process):

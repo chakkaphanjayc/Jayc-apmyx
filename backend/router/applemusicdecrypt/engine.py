@@ -7,7 +7,7 @@ import uuid
 import requests
 
 from ..common import BackendError, classify_error, normalize_tracks
-from .catalog import Catalog
+from .catalog import Catalog, resolve_song_for_storefronts
 from .config import (
     codec_for,
     codec_for_quality,
@@ -285,6 +285,19 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
     flags = Flags(language=catalog.language)
     codec, ripper = codec_for(request), Ripper()
     api = next((val for val in bound.values() if hasattr(val, "download_m3u8")), None)
+    wrapper_client = next((val for val in bound.values() if hasattr(val, "m3u8")), None)
+    account_regions = []
+    if wrapper_client is not None:
+        try:
+            ws = await wrapper_client.status()
+            if isinstance(ws, dict):
+                account_regions = [
+                    str(r).strip().lower()
+                    for r in (ws.get("regions") or [])
+                    if isinstance(r, str) and r.strip()
+                ]
+        except Exception:
+            account_regions = []
     requested_quality = normalize_quality(request.get("quality", "ALAC"), request["settings"])
     auto_downgrade = bool(request["settings"].get("auto-downgrade-quality", True))
     completed, skipped, failed, track_qualities = 0, [], [], []
@@ -357,6 +370,35 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
                 if failure:
                     raise failure
             else:
+                if account_regions and url.storefront.lower() not in account_regions:
+                    resolved = await resolve_song_for_storefronts(
+                        api, raw, url.storefront, account_regions, catalog.language
+                    )
+                    if resolved is None:
+                        regions_label = ", ".join(r.upper() for r in account_regions)
+                        raise BackendError(
+                            "not_found",
+                            f"'{name}' ({raw['id']}) is not available in your Wrapper Lite account region(s): {regions_label} (catalog storefront: {url.storefront.upper()}).",
+                        )
+                    alt_raw, alt_album, alt_sf, remapped = resolved
+                    if remapped:
+                        orig_id = raw["id"]
+                        orig_sf = url.storefront.upper()
+                        alt_name = (alt_raw.get("attributes") or {}).get("name") or alt_raw["id"]
+                        isrc = (raw.get("attributes") or {}).get("isrc") or ""
+                        events.emit(
+                            "log",
+                            level="warning",
+                            message=(
+                                f"{name}: {orig_id} unavailable in {orig_sf}; "
+                                f"matched ISRC {isrc} in {alt_sf.upper()} as {alt_raw['id']} ({alt_name})."
+                            ),
+                        )
+                        raw = alt_raw
+                        album = alt_album
+                        url = parse_track(raw["id"], raw["type"], alt_sf)
+                        if playlist_model:
+                            playlist_model.songIdIndexMapping[raw["id"]] = position
                 if not album:
                     raise BackendError(
                         "invalid_response",
@@ -521,8 +563,9 @@ async def download(request, events, observer, ready, bound, catalog, parent, tra
             }:
                 raise failure
     if failed:
+        code = "not_found" if all(getattr(item, "code", None) == "not_found" for item in failed) else "download_failed"
         raise BackendError(
-            "download_failed",
+            code,
             f"Wrapper Lite downloaded {completed} of {completed + len(failed)} tracks. {failed[0]}",
         )
     unique_actual = list(dict.fromkeys(item["actual_quality"] for item in track_qualities))

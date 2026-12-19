@@ -359,6 +359,91 @@ class AppleMusicDecryptContractTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, "wrapper_unavailable")
         self.assertEqual(get_refused.call_count, 1)
 
+    def test_resolve_song_for_storefronts_remaps_via_isrc(self):
+        from backend.router.applemusicdecrypt.catalog import (
+            pick_best_isrc_candidate,
+            resolve_song_for_storefronts,
+        )
+
+        orig = {
+            "id": "1841799445",
+            "type": "songs",
+            "attributes": {
+                "name": "灯を護る",
+                "albumName": "灯を護る - Single",
+                "durationInMillis": 213693,
+                "isrc": "JPPO02502815",
+                "audioTraits": ["lossless", "lossy-stereo"],
+            },
+        }
+        cand_album = {
+            "id": "6826973713",
+            "type": "songs",
+            "attributes": {
+                "name": "Protect the Light",
+                "albumName": "kettle",
+                "durationInMillis": 213840,
+                "isrc": "JPPO02502815",
+                "audioTraits": ["lossless", "lossy-stereo"],
+                "extendedAssetUrls": {"enhancedHls": "https://example.com/a.m3u8"},
+            },
+            "relationships": {"albums": {"data": [{"id": "6826973471"}]}},
+        }
+        cand_single = {
+            "id": "1842755310",
+            "type": "songs",
+            "attributes": {
+                "name": "Protect the Light",
+                "albumName": "Protect the Light - Single",
+                "durationInMillis": 213693,
+                "isrc": "JPPO02502815",
+                "audioTraits": ["atmos", "lossless", "lossy-stereo"],
+                "extendedAssetUrls": {"enhancedHls": "https://example.com/s.m3u8"},
+            },
+            "relationships": {"albums": {"data": [{"id": "1842755309"}]}},
+        }
+        cand_wrong_isrc = {
+            "id": "9999",
+            "type": "songs",
+            "attributes": {"isrc": "OTHER1234567", "durationInMillis": 213693},
+            "relationships": {"albums": {"data": [{"id": "8888"}]}},
+        }
+        chosen = pick_best_isrc_candidate(orig, [cand_wrong_isrc, cand_album, cand_single])
+        self.assertEqual(chosen["id"], "1842755310")
+
+        # Same region: returns immediately without API calls
+        api_same = Mock(_request=AsyncMock())
+        res_same = asyncio.run(resolve_song_for_storefronts(api_same, orig, "jp", ["jp"], "ja"))
+        self.assertEqual(res_same, (orig, None, "jp", False))
+        api_same._request.assert_not_awaited()
+
+        # Cross-storefront with HEAD 200: keeps original track
+        api_direct = Mock(_request=AsyncMock(return_value=Mock(status_code=200)))
+        res_direct = asyncio.run(resolve_song_for_storefronts(api_direct, orig, "jp", ["th"], "ja"))
+        self.assertEqual(res_direct, (orig, None, "jp", False))
+
+        # Cross-storefront with HEAD 404 -> ISRC remap in TH
+        head_404 = Mock(status_code=404)
+        isrc_resp = Mock(status_code=200)
+        isrc_resp.json.return_value = {"data": [cand_album, cand_single]}
+        album_obj = {"id": "1842755309", "type": "albums", "attributes": {"name": "Protect the Light - Single"}}
+        album_resp = Mock(status_code=200)
+        album_resp.json.return_value = {"data": [album_obj]}
+        api_remap = Mock(_request=AsyncMock(side_effect=[head_404, isrc_resp, album_resp]))
+        res_remap = asyncio.run(resolve_song_for_storefronts(api_remap, orig, "jp", ["th"], "ja"))
+        self.assertIsNotNone(res_remap)
+        song_raw, album_raw, sf, remapped = res_remap
+        self.assertTrue(remapped)
+        self.assertEqual(sf, "th")
+        self.assertEqual(song_raw["id"], "1842755310")
+        self.assertEqual(album_raw["id"], "1842755309")
+
+        # Unavailable ID and no ISRC match -> returns None
+        empty_resp = Mock(status_code=200)
+        empty_resp.json.return_value = {"data": []}
+        api_miss = Mock(_request=AsyncMock(side_effect=[head_404, empty_resp]))
+        self.assertIsNone(asyncio.run(resolve_song_for_storefronts(api_miss, orig, "jp", ["th"], "ja")))
+
     def test_catalog_rejects_foreign_and_repeated_pagination(self):
         api = Mock()
         catalog = Catalog(api, "us", "en-US")

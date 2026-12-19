@@ -515,7 +515,7 @@ class WebService:
                                 self._active.pop(job["id"], None)
                                 self._speed_samples.pop(job["id"], None)
                                 prog = self._progress.pop(job["id"], None)
-                                if isinstance(prog, dict) and prog.get("phase"):
+                                if isinstance(prog, dict) and prog.get("phase") and prog.get("phase") != "complete":
                                     last_stage = str(prog["phase"])
                 if self.store.job_state(job["id"]) == "cancelled":
                     return
